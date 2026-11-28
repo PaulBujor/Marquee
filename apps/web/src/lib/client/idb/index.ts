@@ -23,6 +23,18 @@ export {
 	enqueueEvents
 } from './outbox';
 export {
+	getEventCount,
+	getEventPage,
+	getEvent,
+	getEventWindow,
+	countEventsThrough,
+	stepOf,
+	forEachEventInRange,
+	getEventsForMedia,
+	getNewestEventFor,
+	getPresentReplay
+} from './history';
+export {
 	applyEventToIdb,
 	applyEventsToIdb,
 	getTracking,

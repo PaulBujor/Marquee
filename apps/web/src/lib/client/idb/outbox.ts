@@ -2,7 +2,7 @@ import { openDb, type OutboxEvent } from './db';
 import type { EventEnvelope } from '#lib/sync/events.js';
 
 /** The stored row without its local flag — the wire shape. */
-function toEnvelope(row: OutboxEvent): EventEnvelope {
+export function toEnvelope(row: OutboxEvent): EventEnvelope {
 	return {
 		id: row.id,
 		type: row.type,

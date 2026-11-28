@@ -122,13 +122,42 @@ export function eventSummary(event: EventEnvelope): string {
 	}
 }
 
-/** Mutable accumulator — the LWW clocks never leave this module. */
-type TitleRow = TitleSnapshot & {
+/** One title's row inside a replay, with the LWW clocks the snapshot strips. */
+export type TitleRow = TitleSnapshot & {
 	statusUpdatedAt: number;
 	favoriteUpdatedAt: number;
 	ratingUpdatedAt: number;
 	removedUpdatedAt: number;
 };
+
+/** One episode's last-write state inside a replay: presence is the `watched` verdict. */
+export interface EpisodeEntry {
+	episode: EpisodeWatchSnapshot;
+	watched: boolean;
+	clock: number;
+}
+
+/**
+ * The mutable replay accumulator. Exported so a caller can move a projection by deltas
+ * (`history/cursor.ts`) instead of re-replaying the prefix; the clocks stay inside `applyEvent`.
+ */
+export interface Replay {
+	titles: Map<string, TitleRow>;
+	episodes: Map<string, EpisodeEntry>;
+}
+
+export function emptyReplay(): Replay {
+	return { titles: new Map(), episodes: new Map() };
+}
+
+/** A copy deep enough to diverge: rows and entries are flat, so spreading them is the whole job. */
+export function cloneReplay(replay: Replay): Replay {
+	const titles = new Map<string, TitleRow>();
+	for (const [mediaId, row] of replay.titles) titles.set(mediaId, { ...row });
+	const episodes = new Map<string, EpisodeEntry>();
+	for (const [key, entry] of replay.episodes) episodes.set(key, { ...entry });
+	return { titles, episodes };
+}
 
 function titleRow(replay: Replay, mediaId: string): TitleRow {
 	const existing = replay.titles.get(mediaId);
@@ -147,13 +176,7 @@ function titleRow(replay: Replay, mediaId: string): TitleRow {
 	return row;
 }
 
-interface Replay {
-	titles: Map<string, TitleRow>;
-	/** Presence is a `watched` verdict; the coordinates are kept so a diff can re-emit the event. */
-	episodes: Map<string, { episode: EpisodeWatchSnapshot; watched: boolean; clock: number }>;
-}
-
-function applyEvent(replay: Replay, event: EventEnvelope): void {
+export function applyEvent(replay: Replay, event: EventEnvelope): void {
 	const clock = event.clientCreatedAt;
 	const entityId = event.entityId;
 
@@ -234,7 +257,7 @@ export function orderedLog(events: readonly EventEnvelope[]): EventEnvelope[] {
 }
 
 /** Flattens a replay accumulator into the public, clock-free shape. */
-function snapshot(replay: Replay): HistoryState {
+export function replayState(replay: Replay): HistoryState {
 	const tracking: Record<string, TitleSnapshot> = {};
 	for (const [mediaId, row] of replay.titles) {
 		tracking[mediaId] = {
@@ -253,9 +276,9 @@ function snapshot(replay: Replay): HistoryState {
 
 /** Replays an already-ordered slice of the log. */
 function project(events: readonly EventEnvelope[]): HistoryState {
-	const replay: Replay = { titles: new Map(), episodes: new Map() };
+	const replay = emptyReplay();
 	for (const event of events) applyEvent(replay, event);
-	return snapshot(replay);
+	return replayState(replay);
 }
 
 /**
@@ -282,26 +305,47 @@ export function eventAtStep(
 	return step <= 0 ? undefined : log[Math.min(step, log.length) - 1];
 }
 
-/** One title's state after the first `upto` events — the cheap half of an event's own diff. */
-function titleStateAt(log: readonly EventEnvelope[], mediaId: string, upto: number): HistoryState {
-	const replay: Replay = { titles: new Map(), episodes: new Map() };
-	for (let i = 0; i < Math.min(upto, log.length); i++) {
-		if (log[i].entityId === mediaId) applyEvent(replay, log[i]);
+/**
+ * One title's state from just that title's own events, oldest first, replayed up to (excluding)
+ * `before` — all of them when it's omitted. A title's events are a small slice of the log, so its
+ * undo diff never has to touch the rest of it.
+ */
+export function titleStateAt(own: readonly EventEnvelope[], before?: EventEnvelope): HistoryState {
+	const replay = emptyReplay();
+	for (const event of own) {
+		if (
+			before &&
+			(event.clientCreatedAt > before.clientCreatedAt ||
+				(event.clientCreatedAt === before.clientCreatedAt &&
+					event.id.localeCompare(before.id) >= 0))
+		)
+			break;
+		applyEvent(replay, event);
 	}
-	return snapshot(replay);
+	return replayState(replay);
 }
 
 /**
- * Undoing one event. It diffs the title's state *now* against its state just before `step`'s event,
- * so the write pulls the present back over that event — and is empty when a later event already
- * undid it. Null too for an identity event, which projects no tracking state.
+ * Undoing one event, given the title's own events. It diffs the title as it is *now* against as it
+ * was just before `event`, so the write pulls the present back over that event — and is empty when a
+ * later event already undid it. Null too for an identity event, which projects no tracking state.
  */
+export function eventDiffFor(
+	own: readonly EventEnvelope[],
+	event: EventEnvelope
+): TitleDiff | null {
+	if (event.type.startsWith('media.')) return null;
+	return diffStates(titleStateAt(own), titleStateAt(own, event))[0] ?? null;
+}
+
+/** `eventDiffFor` over a whole ordered log — the tests' and callers' convenience path. */
 export function eventDiff(log: readonly EventEnvelope[], step: number): TitleDiff | null {
 	const event = eventAtStep(log, step);
-	if (!event || event.type.startsWith('media.')) return null;
-	const before = titleStateAt(log, event.entityId, step - 1);
-	const now = titleStateAt(log, event.entityId, log.length);
-	return diffStates(now, before)[0] ?? null;
+	if (!event) return null;
+	return eventDiffFor(
+		log.filter((each) => each.entityId === event.entityId),
+		event
+	);
 }
 
 /** A title is on the user's lists when it has a row that isn't tombstoned. */

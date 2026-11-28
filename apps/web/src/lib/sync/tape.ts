@@ -3,23 +3,29 @@
  *
  * One tile is always one event: the tape never decimates or skips. Range comes from motion (a fling
  * crosses hundreds of events a second) and from the pitch, so a log of thousands costs exactly the
- * same DOM as a log of twenty — `visibleRange` is the whole trick, and it is the only reason
- * "thousands of events" is a non-issue rather than a performance problem.
+ * same DOM as a log of twenty — `visibleRange` is the whole trick. The events behind those tiles
+ * are held in a window that follows the pointer (see `history/window.ts`), so a tile outside it is
+ * a placeholder rather than a cold read.
  */
-import type { EventEnvelope } from './events.js';
-
-/** px per event: a broad sweep, the default rhythm, and single-event precision. */
-export const PITCHES = [10, 28, 44] as const;
-
-/** Index into `PITCHES` the tape opens on. */
-export const DEFAULT_PITCH = 1;
+/** One tile's width in px: the poster size the tape is read at, so there is one pitch. */
+export const TILE_WIDTH = 44;
 
 /** Above this speed (events/second) tiles become placeholders — nobody reads a fling. */
 export const TILE_SPEED_LIMIT = 60;
 
-/** Momentum decay per 60Hz frame, and the speed at which a fling hands over to the settle. */
-export const FLING_DECAY = 0.94;
-export const FLING_REST_SPEED = 1.5;
+/**
+ * A flick's reach. With no zoom, range has to come from the gesture: travel grows with the square
+ * of the release speed, so a nudge moves a handful of events and a hard flick sweeps the log.
+ * `FLING_RESISTANCE` is events per (event/second)² — lower it to throw further.
+ */
+export const FLING_RESISTANCE = 20;
+
+/** Above this, a release is a scrub rather than a flick; it's clamped so one gesture can't leap out. */
+export const FLING_MAX_SPEED = 400;
+
+/** Momentum decay per 60Hz frame, and the release speed below which nothing is thrown at all. */
+export const FLING_DECAY = 0.9;
+export const FLING_REST_SPEED = 25;
 
 /**
  * An index is a position in `0..length`, where `length` is "now" (the newest end of the log) and `0`
@@ -34,23 +40,32 @@ export function settleIndex(index: number, length: number): number {
 	return Math.round(clampIndex(index, length));
 }
 
-/** The continuous index an offset (in px) puts under the pointer. */
-export function indexAtOffset(offsetPx: number, pitch: number): number {
-	return offsetPx / pitch;
+/** The offset (in px) that puts `index` under the pointer. */
+export function offsetForIndex(index: number): number {
+	return index * TILE_WIDTH;
 }
 
-/** The offset (in px) that puts `index` under the pointer — the inverse of `indexAtOffset`. */
-export function offsetForIndex(index: number, pitch: number): number {
-	return index * pitch;
+/** How far (in events) a flick released at `velocity` events/second carries. */
+export function flingTravel(velocity: number): number {
+	const speed = Math.min(Math.abs(velocity), FLING_MAX_SPEED);
+	return (speed * speed) / FLING_RESISTANCE;
 }
 
 /**
- * Where a fling comes to rest: each frame keeps `FLING_DECAY` of the speed, so the total travel is a
- * geometric series — `v · dt / (1 − decay)` — and a fling never carries past either end of the log.
+ * Where a fling comes to rest. It never carries past either end of the log, so a hard flick into the
+ * start of a young log lands on the first event rather than scrolling off it.
  */
 export function flingRest(index: number, velocity: number, length: number): number {
-	const travel = (velocity * (1 / 60)) / (1 - FLING_DECAY);
+	const travel = flingTravel(velocity) * Math.sign(velocity);
 	return clampIndex(index + travel, length);
+}
+
+/**
+ * The speed a glide starts at to cover `travel` events: each frame keeps `FLING_DECAY` of it after
+ * one decay step, so the distance is the geometric series `v · dt · decay / (1 − decay)`.
+ */
+export function flingSpeed(travel: number): number {
+	return (Math.abs(travel) * 60 * (1 - FLING_DECAY)) / FLING_DECAY;
 }
 
 /** Whether tiles say anything at this speed, or are placeholders. */
@@ -65,40 +80,40 @@ export function tilesRenderable(eventsPerSecond: number): boolean {
  */
 export function visibleRange(
 	index: number,
-	pitch: number,
 	width: number,
 	length: number,
 	overscan = 6
 ): { start: number; end: number } {
-	if (!(pitch > 0) || !(length > 0)) return { start: 0, end: 0 };
-	const span = Math.ceil(width / 2 / pitch) + overscan;
+	if (!(width > 0) || !(length > 0)) return { start: 0, end: 0 };
+	const span = Math.ceil(width / 2 / TILE_WIDTH) + overscan;
 	return {
 		start: Math.max(0, Math.floor(index) - span),
 		end: Math.min(length, Math.ceil(index) + span)
 	};
 }
 
-/** A jump chip: the day, and the index that stands at the end of it. */
+/** A jump chip: the step that stands at the end of a day, and the day's label. */
 export interface DayAnchor {
 	step: number;
 	label: string;
 }
 
+/** Every chip carries the same date, so one formatter serves them all. */
+const DAY_LABEL = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric' });
+
 /**
- * One chip per local calendar day, newest first, each pointing at the index that ends that day (so
- * today's chip is "now"). Capped at `max` because a year of days is not a jump control — the filter
- * and the tape are for the rest.
+ * The local calendar day a timestamp falls in: its first and last millisecond, and its chip label.
+ * Chips seek by timestamp — the day's end is the count of events a chip jumps to — so the day is
+ * the only thing the tape needs from a timestamp.
  */
-export function dayAnchors(log: readonly EventEnvelope[], max = 7): DayAnchor[] {
-	const format = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric' });
-	const chips: DayAnchor[] = [];
-	let currentDay = '';
-	for (let i = log.length - 1; i >= 0 && chips.length < max; i--) {
-		const date = new Date(log[i].clientCreatedAt);
-		const day = `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
-		if (day === currentDay) continue;
-		currentDay = day;
-		chips.push({ step: i + 1, label: format.format(date) });
-	}
-	return chips;
+export function dayOf(ms: number): { start: number; end: number; label: string } {
+	const date = new Date(ms);
+	const year = date.getFullYear();
+	const month = date.getMonth();
+	const day = date.getDate();
+	return {
+		start: new Date(year, month, day).getTime(),
+		end: new Date(year, month, day + 1).getTime() - 1,
+		label: DAY_LABEL.format(date)
+	};
 }

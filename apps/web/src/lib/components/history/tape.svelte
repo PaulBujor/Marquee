@@ -15,7 +15,10 @@
 	import {
 		FLING_DECAY,
 		FLING_REST_SPEED,
+		TILE_WIDTH,
 		clampIndex,
+		flingRest,
+		flingSpeed,
 		offsetForIndex,
 		settleIndex,
 		tilesRenderable,
@@ -27,14 +30,12 @@
 		length: number;
 		/** The settled event index. */
 		index: number;
-		/** Px per event. */
-		pitch: number;
 		/** Spoken position for assistive tech. */
 		valueLabel: string;
 		/** One tile's contents: the index, and whether it's a mid-fling placeholder. */
 		tile: Snippet<[number, boolean]>;
 	}
-	let { length, index = $bindable(0), pitch, valueLabel, tile }: Props = $props();
+	let { length, index = $bindable(0), valueLabel, tile }: Props = $props();
 
 	const SPEED_SMOOTHING = 0.3;
 	const SETTLE_MS = 220;
@@ -54,7 +55,14 @@
 
 	const reduced = $derived(prefersReducedMotion.current);
 	const ghost = $derived(!tilesRenderable(speed));
-	const range = $derived(visibleRange(position, pitch, width, length));
+	const range = $derived(visibleRange(position, width, length));
+	/**
+	 * The strip's offset: the selected tile's **centre** sits under the pointer, not its leading edge.
+	 * The half-tile shift is what makes "the tile under the line" the selected one, at both ends too —
+	 * the ends clamp the index, so the first and last tiles stay fully on screen rather than half
+	 * under the pointer.
+	 */
+	const offset = $derived(width / 2 - offsetForIndex(position) - TILE_WIDTH / 2);
 	const tiles = $derived(
 		Array.from({ length: range.end - range.start + 1 }, (_, i) => range.start + i)
 	);
@@ -125,19 +133,31 @@
 		frame = requestAnimationFrame(step);
 	}
 
-	/** Exponential decay until the fling is too slow to read, then land on a whole event. */
+	/**
+	 * Exponential decay from the speed that covers the flick's whole reach, so the glide arrives on
+	 * the event it was always going to reach instead of stopping wherever the decay ran out.
+	 */
 	function fling(velocity: number): void {
 		stopMotion();
-		let speedNow = velocity;
+		const target = flingRest(position, velocity, length);
+		const direction = Math.sign(target - position);
+		if (direction === 0) {
+			settleTo(target);
+			return;
+		}
+		let speedNow = flingSpeed(target - position);
 		const step = () => {
 			speedNow *= FLING_DECAY;
-			position = clampIndex(position + speedNow / 60, length);
-			speed = Math.abs(speedNow);
-			if (Math.abs(speedNow) < FLING_REST_SPEED) {
+			const move = speedNow / 60;
+			if (speedNow < FLING_REST_SPEED || move >= Math.abs(target - position)) {
 				frame = 0;
-				settleTo(position);
+				position = target;
+				speed = speedNow;
+				settleTo(target);
 				return;
 			}
+			position += direction * move;
+			speed = speedNow;
 			frame = requestAnimationFrame(step);
 		};
 		frame = requestAnimationFrame(step);
@@ -158,7 +178,7 @@
 
 	function onPointerMove(event: PointerEvent): void {
 		if (!dragging) return;
-		const next = clampIndex(startPosition - (event.clientX - startX) / pitch, length);
+		const next = clampIndex(startPosition - (event.clientX - startX) / TILE_WIDTH, length);
 		const elapsed = event.timeStamp - lastSample.at;
 		if (elapsed > 0) {
 			const instant = (next - lastSample.position) / (elapsed / 1000);
@@ -181,7 +201,7 @@
 	function onWheel(event: WheelEvent): void {
 		event.preventDefault();
 		stopMotion();
-		position = clampIndex(position + (event.deltaY + event.deltaX) / pitch, length);
+		position = clampIndex(position + (event.deltaY + event.deltaX) / TILE_WIDTH, length);
 		speed = 0;
 		commit();
 		if (wheelTimer) clearTimeout(wheelTimer);
@@ -250,10 +270,10 @@
 >
 	<ul
 		class="absolute top-0 left-0 flex h-full will-change-transform"
-		style:transform={`translate3d(${width / 2 - offsetForIndex(position, pitch) + range.start * pitch}px, 0, 0)`}
+		style:transform={`translate3d(${offset + range.start * TILE_WIDTH}px, 0, 0)`}
 	>
 		{#each tiles as step (step)}
-			<li class="h-full shrink-0 px-px" style:width={`${pitch}px`}>
+			<li class="h-full shrink-0 px-px" style:width={`${TILE_WIDTH}px`}>
 				{@render tile(step, ghost)}
 			</li>
 		{/each}

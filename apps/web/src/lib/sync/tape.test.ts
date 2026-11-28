@@ -1,13 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { createEvent, type EventEnvelope } from './events.js';
 import {
-	DEFAULT_PITCH,
-	PITCHES,
+	FLING_DECAY,
+	FLING_MAX_SPEED,
+	FLING_REST_SPEED,
 	TILE_SPEED_LIMIT,
+	TILE_WIDTH,
 	clampIndex,
-	dayAnchors,
+	dayOf,
 	flingRest,
-	indexAtOffset,
+	flingSpeed,
+	flingTravel,
 	offsetForIndex,
 	settleIndex,
 	tilesRenderable,
@@ -15,26 +17,19 @@ import {
 } from './tape.js';
 
 describe('index and offset', () => {
-	it('round-trips at every pitch', () => {
-		for (const pitch of PITCHES) {
-			for (const index of [0, 1, 7, 42, 1499]) {
-				expect(indexAtOffset(offsetForIndex(index, pitch), pitch)).toBeCloseTo(index, 10);
-			}
-		}
+	it('draws one tile per event at a fixed width', () => {
+		expect(offsetForIndex(0)).toBe(0);
+		expect(offsetForIndex(7)).toBe(7 * TILE_WIDTH);
 	});
 
-	it('preserves the anchor across a pitch change', () => {
-		const index = 312.5;
-		for (const pitch of PITCHES) {
-			// The same index sits under the pointer whatever the zoom.
-			expect(indexAtOffset(offsetForIndex(index, pitch), pitch)).toBeCloseTo(index, 10);
+	it('puts the selected tile centre on the pointer, at both ends too', () => {
+		// The strip is drawn at `width / 2 - offsetForIndex(position) - TILE_WIDTH / 2`, so the tile
+		// at `position` spans half a tile either side of the pointer — the line is on its centre.
+		const width = 400;
+		for (const position of [0, 1, 42, 2500]) {
+			const left = width / 2 - offsetForIndex(position) - TILE_WIDTH / 2;
+			expect(left + position * TILE_WIDTH + TILE_WIDTH / 2).toBeCloseTo(width / 2, 10);
 		}
-	});
-
-	it('has a default pitch that shows a readable slice and still crosses range', () => {
-		expect(PITCHES[DEFAULT_PITCH]).toBe(28);
-		expect(PITCHES[0]).toBeLessThan(PITCHES[DEFAULT_PITCH]);
-		expect(PITCHES[PITCHES.length - 1]).toBeGreaterThan(PITCHES[DEFAULT_PITCH]);
 	});
 });
 
@@ -58,20 +53,32 @@ describe('the ends', () => {
 	});
 });
 
-describe('momentum', () => {
-	it('lands on a whole event', () => {
-		for (const velocity of [-120, -18, 0, 18, 120]) {
-			const rest = flingRest(120, velocity, 5000);
-			expect(Number.isInteger(settleIndex(rest, 5000))).toBe(true);
-			expect(settleIndex(rest, 5000)).toBeCloseTo(Math.round(rest), 10);
-		}
+describe('fling reach', () => {
+	it('sweeps most of a log on a hard flick and nudges on a slow one', () => {
+		// 200 events/second is a hard flick of a hand across a phone (~8,800 px/s at 44px a tile).
+		expect(flingTravel(200)).toBeGreaterThanOrEqual(2000);
+		expect(flingTravel(FLING_REST_SPEED)).toBeLessThan(50);
 	});
 
-	it('carries further the faster the fling', () => {
-		const slow = flingRest(100, 30, 5000) - 100;
-		const fast = flingRest(100, 300, 5000) - 100;
-		expect(fast).toBeGreaterThan(slow);
-		expect(slow).toBeGreaterThan(0);
+	it('carries further the faster the fling, and never backwards', () => {
+		expect(flingTravel(-200)).toBe(flingTravel(200));
+		expect(flingTravel(300)).toBeGreaterThan(flingTravel(200));
+		expect(flingRest(100, 300, 5000)).toBeGreaterThan(flingRest(100, 30, 5000));
+	});
+
+	it('caps the release speed, so one gesture cannot leap out of the log', () => {
+		expect(flingTravel(10_000)).toBe(flingTravel(FLING_MAX_SPEED));
+	});
+
+	it('starts the glide at a speed whose decay covers exactly that reach', () => {
+		const travel = flingTravel(200);
+		let speedNow = flingSpeed(travel);
+		let moved = 0;
+		for (let frame = 0; frame < 600; frame += 1) {
+			speedNow *= FLING_DECAY;
+			moved += speedNow / 60;
+		}
+		expect(moved).toBeCloseTo(travel, 0);
 	});
 });
 
@@ -86,55 +93,51 @@ describe('tile rendering threshold', () => {
 
 describe('visibleRange', () => {
 	it('renders a fixed-size window, however long the log is', () => {
-		const short = visibleRange(10, 28, 400, 20);
-		const long = visibleRange(10, 28, 400, 20_000);
+		const short = visibleRange(10, 400, 20);
+		const long = visibleRange(10, 400, 20_000);
 		expect(long.start).toBe(0);
 		expect(short.end).toBe(20);
 		expect(long.end - long.start).toBeLessThanOrEqual(60);
 	});
 
 	it('follows the pointer without growing', () => {
-		const near = visibleRange(4000, 28, 400, 20_000);
-		const further = visibleRange(8000, 28, 400, 20_000);
+		const near = visibleRange(4000, 400, 20_000);
+		const further = visibleRange(8000, 400, 20_000);
 		expect(near.end - near.start).toBe(further.end - further.start);
 		expect(further.start).toBeGreaterThan(near.start);
 	});
 
-	it('zooms out with a smaller pitch', () => {
-		const wide = visibleRange(500, 10, 400, 20_000);
-		const precise = visibleRange(500, 44, 400, 20_000);
-		expect(wide.end - wide.start).toBeGreaterThan(precise.end - precise.start);
-	});
-
 	it('is empty for a log with no events', () => {
-		expect(visibleRange(0, 28, 400, 0)).toEqual({ start: 0, end: 0 });
+		expect(visibleRange(0, 400, 0)).toEqual({ start: 0, end: 0 });
 	});
 });
 
-describe('dayAnchors', () => {
-	function ev(clock: number): EventEnvelope {
-		return createEvent('tracking.added', `movie/${clock}`, { status: 'watching' }, 'device', clock);
-	}
-
-	it('puts one chip on each local day, newest first, pointing at the day it ends', () => {
-		const at = (iso: string) => new Date(`${iso}T12:00:00`).getTime();
-		const log = [
-			ev(at('2026-01-01')),
-			ev(at('2026-01-01') + 1000),
-			ev(at('2026-01-02')),
-			ev(at('2026-01-04'))
-		];
-		const chips = dayAnchors(log);
-		expect(chips).toHaveLength(3);
-		expect(chips[0].step).toBe(4); // today ends at "now"
-		expect(chips[1].step).toBe(3);
-		expect(chips[2].step).toBe(2);
+describe('dayOf', () => {
+	it('spans the local calendar day the timestamp falls in', () => {
+		const at = new Date(2026, 0, 15, 13, 30).getTime();
+		const day = dayOf(at);
+		expect(day.start).toBeLessThanOrEqual(at);
+		expect(day.end).toBeGreaterThanOrEqual(at);
+		// First and last millisecond of the local day, whatever the timezone.
+		expect(new Date(day.start).getHours()).toBe(0);
+		expect(new Date(day.start).getMinutes()).toBe(0);
+		expect(new Date(day.end + 1).getHours()).toBe(0);
+		expect(day.end - day.start + 1).toBeGreaterThanOrEqual(23 * 3_600_000);
 	});
 
-	it('caps the list, and an empty log has no chips', () => {
-		const at = (day: number) => new Date(2026, 0, day, 12).getTime();
-		const log = Array.from({ length: 12 }, (_, i) => ev(at(i + 1)));
-		expect(dayAnchors(log, 5)).toHaveLength(5);
-		expect(dayAnchors([])).toEqual([]);
+	it('separates consecutive days and labels each one', () => {
+		const today = dayOf(new Date(2026, 0, 15, 23, 59).getTime());
+		const yesterday = dayOf(new Date(2026, 0, 14, 0, 1).getTime());
+		expect(yesterday.end).toBeLessThan(today.start);
+		expect(today.start - yesterday.start).toBeGreaterThanOrEqual(23 * 3_600_000);
+		expect(today.start - yesterday.start).toBeLessThanOrEqual(25 * 3_600_000);
+		expect(yesterday.label).not.toBe(today.label);
+	});
+
+	it('points at the day a seek lands in, not at the timestamp', () => {
+		const midnight = dayOf(new Date(2026, 0, 15, 0, 0).getTime());
+		const last = dayOf(new Date(2026, 0, 15, 23, 59, 59, 999).getTime());
+		expect(last.start).toBe(midnight.start);
+		expect(last.end).toBe(midnight.end);
 	});
 });
