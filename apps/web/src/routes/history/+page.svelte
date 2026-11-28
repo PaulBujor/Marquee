@@ -122,6 +122,8 @@
 	/** Each title's last touched step, from the warm replay — see `countTouched`. */
 	let lastTouch: Record<string, number> = {};
 	let warming: Promise<void> | null = null;
+	/** Mirrors `projecting`: a walk that a newer `load()` superseded must not adopt its cursor. */
+	let warmGeneration = 0;
 	let growing = false;
 	let loading = false;
 	let reload = false;
@@ -215,23 +217,33 @@
 	/**
 	 * Walks the log into the cursor once, so the tape can move both ways from the first touch. Only
 	 * the tail is journalled: that's as far back as a flick reaches before a checkpoint takes over.
+	 *
+	 * Walks into a **fresh** cursor and adopts it on completion. Seeding `cursorAt(total, …)` and then
+	 * walking that same object over every event left `cursor.step` at twice the log length, with undo
+	 * records captured against the present — a whole-log replay nested inside the real one.
 	 */
 	function warm(total: number): void {
 		const touched: Record<string, number> = {};
-		const walking = cursor;
-		warming = (async () => {
+		const walking = createCursor();
+		const generation = ++warmGeneration;
+		const walk = (async () => {
 			try {
 				await forEachEventInRange(0, total, (event, ordinal) => {
 					if (!event.type.startsWith('media.')) touched[event.entityId] = ordinal + 1;
 					stepForward(walking, event, ordinal + 1 > total - JOURNAL_EVENTS);
 				});
-				if (walking === cursor) lastTouch = touched;
+				// Adopt only while this walk is still the current one: a newer load() supersedes it.
+				if (warmGeneration === generation) {
+					cursor = walking;
+					lastTouch = touched;
+				}
 			} catch (err) {
 				console.error('history: could not walk the log into the cursor', err);
 			} finally {
-				if (walking === cursor) warming = null;
+				if (warmGeneration === generation) warming = null;
 			}
 		})();
+		warming = walk;
 	}
 
 	/** One chip per local day with events, newest first, each seeking by timestamp — never by scan. */

@@ -177,6 +177,10 @@ let activeUserId: string | null = null;
 export function setActiveUser(userId: string | null): void {
 	if (userId === activeUserId) return;
 	activeUserId = userId;
+	// Close the outgoing connection before dropping the handle: leaving it open pins this user's
+	// database, so a later wipe of it can be blocked (`deleteDatabase` fires `onblocked`) while the
+	// reset still reports success. Same treatment as the `blocking()` handler below.
+	void dbPromise?.then((db) => db.close()).catch(() => {});
 	dbPromise = null; // the next openDb opens the new user's database
 }
 
