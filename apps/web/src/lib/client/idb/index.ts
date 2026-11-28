@@ -14,7 +14,26 @@ export type {
 	ClientMediaLink,
 	MarqueeDatabase
 } from './db';
-export { getUnsynced, markSynced, enqueueEvent, enqueueEvents } from './outbox';
+export {
+	getUnsynced,
+	getAllEvents,
+	putPulledEvents,
+	markSynced,
+	enqueueEvent,
+	enqueueEvents
+} from './outbox';
+export {
+	getEventCount,
+	getEventPage,
+	getEvent,
+	getEventWindow,
+	countEventsThrough,
+	stepOf,
+	forEachEventInRange,
+	getEventsForMedia,
+	getNewestEventFor,
+	getPresentReplay
+} from './history';
 export {
 	applyEventToIdb,
 	applyEventsToIdb,

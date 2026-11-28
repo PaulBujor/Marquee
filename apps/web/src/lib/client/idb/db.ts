@@ -113,7 +113,16 @@ export interface MarqueeDB extends DBSchema {
 	events: {
 		key: string;
 		value: OutboxEvent;
-		indexes: { by_synced: number; by_clientCreatedAt: number };
+		/**
+		 * `by_time` and `by_entity_time` are compound so a key carries its tiebreak: the log's order is
+		 * `(clientCreatedAt, id)`, and two events in the same millisecond must page and seek exactly.
+		 */
+		indexes: {
+			by_synced: number;
+			by_clientCreatedAt: number;
+			by_time: [number, string];
+			by_entity_time: [string, number];
+		};
 	};
 	tracking: { key: string; value: ClientTracking; indexes: { by_status: string } };
 	media: { key: string; value: ClientMedia };
@@ -137,7 +146,26 @@ export interface MarqueeDB extends DBSchema {
 export type MarqueeDatabase = IDBPDatabase<MarqueeDB>;
 
 const DB_NAME = 'marquee';
-const DB_VERSION = 5;
+const DB_VERSION = 6;
+
+/** Every index the events store carries, added to an existing store as well as a new one. */
+const EVENT_INDEXES: [string, string | string[]][] = [
+	['by_synced', 'synced'],
+	['by_clientCreatedAt', 'clientCreatedAt'],
+	['by_time', ['clientCreatedAt', 'id']],
+	['by_entity_time', ['entityId', 'clientCreatedAt']]
+];
+
+interface IndexableStore {
+	indexNames: DOMStringList;
+	createIndex(name: string, keyPath: string | string[]): void;
+}
+
+function ensureEventIndexes(store: IndexableStore): void {
+	for (const [name, keyPath] of EVENT_INDEXES) {
+		if (!store.indexNames.contains(name)) store.createIndex(name, keyPath);
+	}
+}
 
 let dbPromise: Promise<MarqueeDatabase> | null = null;
 let activeUserId: string | null = null;
@@ -149,6 +177,10 @@ let activeUserId: string | null = null;
 export function setActiveUser(userId: string | null): void {
 	if (userId === activeUserId) return;
 	activeUserId = userId;
+	// Close the outgoing connection before dropping the handle: leaving it open pins this user's
+	// database, so a later wipe of it can be blocked (`deleteDatabase` fires `onblocked`) while the
+	// reset still reports success. Same treatment as the `blocking()` handler below.
+	void dbPromise?.then((db) => db.close()).catch(() => {});
 	dbPromise = null; // the next openDb opens the new user's database
 }
 
@@ -176,12 +208,13 @@ export function openDb(): Promise<MarqueeDatabase> {
 	}
 	if (!dbPromise) {
 		dbPromise = openDB<MarqueeDB>(`${DB_NAME}-${activeUserId}`, DB_VERSION, {
-			upgrade(db) {
-				if (!db.objectStoreNames.contains('events')) {
-					const events = db.createObjectStore('events', { keyPath: 'id' });
-					events.createIndex('by_synced', 'synced');
-					events.createIndex('by_clientCreatedAt', 'clientCreatedAt');
-				}
+			upgrade(db, _oldVersion, _newVersion, transaction) {
+				// Indexes are added to the store an older database already has, not just to a new one.
+				ensureEventIndexes(
+					db.objectStoreNames.contains('events')
+						? transaction.objectStore('events')
+						: db.createObjectStore('events', { keyPath: 'id' })
+				);
 				if (!db.objectStoreNames.contains('tracking')) {
 					const tracking = db.createObjectStore('tracking', { keyPath: 'mediaId' });
 					tracking.createIndex('by_status', 'status');
