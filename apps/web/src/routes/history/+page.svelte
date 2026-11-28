@@ -75,6 +75,7 @@
 	const nowState = $derived(stateAtStep(log, log.length));
 	const counts = $derived(summarize(stepState));
 	const sinceDiffs = $derived(diffStates(nowState, stepState));
+	const sinceEventCount = $derived(compensatingEventCount(sinceDiffs));
 	const touched = $derived(touchedAfterStep(log, index).length);
 	const chips = $derived(dayAnchors(log));
 	const selectedAgo = $derived(selected ? relativeAgo(anchor - selected.clientCreatedAt) : 'now');
@@ -345,7 +346,7 @@
 						onclick={() => eventChanges && restore([eventChanges])}
 						aria-label={`Undo ${eventSummary(selected)} on ${item?.title ?? 'this title'}`}
 					>
-						Undo
+						Undo this event
 					</Button>
 				</div>
 			{/if}
@@ -359,9 +360,42 @@
 		</section>
 
 		{#if sinceDiffs.length > 0}
+			{@const titles = `${sinceDiffs.length} ${sinceDiffs.length === 1 ? 'title' : 'titles'}`}
+			<div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card p-4">
+				<div class="flex min-w-0 flex-col gap-0.5">
+					<span class="text-sm font-medium">Restore this point</span>
+					<span class="text-xs text-muted-foreground">
+						Moves {titles} back to how they were at event {index} of {log.length} · writes {sinceEventCount}
+						events, deletes nothing
+					</span>
+				</div>
+				<AlertDialog.Root>
+					<AlertDialog.Trigger class={buttonVariants({ size: 'sm' })} disabled={busy}>
+						Restore to this point
+					</AlertDialog.Trigger>
+					<AlertDialog.Content>
+						<AlertDialog.Header>
+							<AlertDialog.Title>Rewind {titles}?</AlertDialog.Title>
+							<AlertDialog.Description>
+								This writes {sinceEventCount} events, moving {titles} back to how they were at event {index}
+								of
+								{log.length}. Nothing is deleted — the changes sync to your other devices like any
+								other edit.
+							</AlertDialog.Description>
+						</AlertDialog.Header>
+						<AlertDialog.Footer>
+							<AlertDialog.Cancel>Keep as is</AlertDialog.Cancel>
+							<Button variant="outline" onclick={() => restore(sinceDiffs)} disabled={busy}>
+								Rewind them
+							</Button>
+						</AlertDialog.Footer>
+					</AlertDialog.Content>
+				</AlertDialog.Root>
+			</div>
+
 			<details class="rounded-xl border bg-card p-4">
 				<summary class="cursor-pointer text-sm font-medium">
-					Changed since this event · {sinceDiffs.length}
+					Titles that differ · {sinceDiffs.length}
 					{sinceDiffs.length === 1 ? 'title' : 'titles'}
 				</summary>
 
@@ -396,33 +430,6 @@
 						</li>
 					{/each}
 				</ul>
-
-				<div class="flex flex-wrap items-center justify-between gap-3 border-t pt-3">
-					<p class="text-xs text-muted-foreground">
-						Writes {compensatingEventCount(sinceDiffs)} events through sync — nothing is deleted.
-					</p>
-					<AlertDialog.Root>
-						<AlertDialog.Trigger class={buttonVariants({ size: 'sm' })} disabled={busy}>
-							Restore everything shown
-						</AlertDialog.Trigger>
-						<AlertDialog.Content>
-							<AlertDialog.Header>
-								<AlertDialog.Title>Rewind {sinceDiffs.length} titles?</AlertDialog.Title>
-								<AlertDialog.Description>
-									This writes {compensatingEventCount(sinceDiffs)} events, moving {sinceDiffs.length}
-									titles back to how they were at event {index} of {log.length}. Nothing is deleted
-									— the changes sync to your other devices like any other edit.
-								</AlertDialog.Description>
-							</AlertDialog.Header>
-							<AlertDialog.Footer>
-								<AlertDialog.Cancel>Keep as is</AlertDialog.Cancel>
-								<Button variant="outline" onclick={() => restore(sinceDiffs)} disabled={busy}>
-									Rewind them
-								</Button>
-							</AlertDialog.Footer>
-						</AlertDialog.Content>
-					</AlertDialog.Root>
-				</div>
 			</details>
 		{/if}
 	{/if}
