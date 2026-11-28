@@ -11,7 +11,7 @@
 	import type { Snippet } from 'svelte';
 	import { onDestroy } from 'svelte';
 	import { prefersReducedMotion } from 'svelte/motion';
-	import { haptics } from '#lib/client/history/haptics.svelte.js';
+	import { haptics } from '#lib/client/history/haptics.js';
 	import {
 		FLING_DECAY,
 		FLING_REST_SPEED,
