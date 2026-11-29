@@ -55,6 +55,7 @@
 		type EventWindow
 	} from '#lib/client/history/window.js';
 	import { sync } from '#lib/client/sync/engine.svelte.js';
+	import { backfillHistory, type BackfillProgress } from '#lib/client/sync/backfill.js';
 	import { dayOf, settleIndex, type DayAnchor } from '#lib/sync/tape.js';
 	import {
 		STATUS_LABELS,
@@ -114,6 +115,8 @@
 	let ready = $state(false);
 	let busy = $state(false);
 	let status = $state('');
+	/** Set while the one-time fill of the account's older history is running. */
+	let backfill = $state<BackfillProgress | null>(null);
 
 	// Deliberately outside `$state`: the cursor holds the whole library and the window holds
 	// thousands of events, and neither is something a component should deep-proxy.
@@ -204,8 +207,11 @@
 		}
 		// A rewind's own events land at the end, but a pull can land anywhere in the order, so any
 		// change to the count rebuilds the ordinals the tape and the cursor work in.
+		const atNow = first || index === count;
 		count = total;
-		index = first ? total : settleIndex(index, total);
+		// The log grows at the *past* end (a pull, or the one-time backfill), so a pointer resting on
+		// now stays on now instead of sliding back to the same ordinal of a much longer log.
+		index = atNow ? total : settleIndex(index, total);
 		logWindow = await getEventWindow(index, WINDOW_EVENTS);
 		cursor = cursorAt(total, replay);
 		ready = true;
@@ -267,6 +273,28 @@
 		if (!data.user) return;
 		void sync.revision;
 		void load();
+	});
+
+	// One-time fill of the account's older history: a device only ever stored what it pulled from its
+	// then-cursor onward. Runs beside the page rather than gating it, and only once — the marker in
+	// `meta` makes it resumable and then final.
+	$effect(() => {
+		if (!data.user) return;
+		let live = true;
+		void backfillHistory({
+			onProgress: (progress) => {
+				if (live) backfill = progress;
+			}
+		})
+			.catch((err) => console.error('history: could not load the earlier log', err))
+			.finally(() => {
+				if (!live) return;
+				backfill = null;
+				void load();
+			});
+		return () => {
+			live = false;
+		};
 	});
 
 	function queueProjection(target: number): void {
@@ -546,11 +574,22 @@
 			</div>
 		{/if}
 
-		{#if ready && count === 0}
+		{#if backfill && count === 0}
+			<p class="py-10 text-center text-sm text-muted-foreground" role="status">
+				Loading your history — {backfill.loaded.toLocaleString()} of
+				{backfill.total.toLocaleString()}…
+			</p>
+		{:else if ready && count === 0}
 			<p class="py-10 text-center text-sm text-muted-foreground">
 				Nothing to rewind yet — your history starts with your first tracked title.
 			</p>
 		{:else}
+			{#if backfill}
+				<p class="text-center text-xs text-muted-foreground" role="status">
+					Loading your history — {backfill.loaded.toLocaleString()} of
+					{backfill.total.toLocaleString()}…
+				</p>
+			{/if}
 			<Tape length={count} bind:index valueLabel={tapeValue} {tile} />
 
 			<div class="flex flex-wrap items-center justify-between gap-2">

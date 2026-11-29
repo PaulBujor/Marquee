@@ -1,4 +1,4 @@
-import { openDb, type MetaEntry, type MetaKey, type MetaValues } from './db';
+import { openDb, type HistoryBackfill, type MetaEntry, type MetaKey, type MetaValues } from './db';
 
 async function getMeta<K extends MetaKey>(key: K): Promise<MetaValues[K] | undefined> {
 	const db = await openDb();
@@ -43,6 +43,15 @@ export async function getLastFullMediaCheck(): Promise<number> {
 
 export async function setLastFullMediaCheck(at: number): Promise<void> {
 	await setMeta('lastFullMediaCheck', at);
+}
+
+/** Undefined until the one-time backfill of the server's history starts. */
+export async function getHistoryBackfill(): Promise<HistoryBackfill | undefined> {
+	return getMeta('historyBackfill');
+}
+
+export async function setHistoryBackfill(progress: HistoryBackfill): Promise<void> {
+	await setMeta('historyBackfill', progress);
 }
 
 const RECENT_SEARCHES_LIMIT = 25;
