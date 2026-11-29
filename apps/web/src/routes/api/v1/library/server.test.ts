@@ -7,6 +7,7 @@ import {
 	episodeWatches,
 	events,
 	media,
+	mediaExternalIds,
 	tracking,
 	users
 } from '#lib/server/db/schema.js';
@@ -43,6 +44,14 @@ async function seedMedia(id: string, over: Partial<typeof media.$inferInsert> = 
 		posterPath: '/poster.jpg',
 		...over
 	});
+}
+
+async function alias(
+	mediaId: string,
+	provider: 'tmdb' | 'imdb',
+	externalId: string
+): Promise<void> {
+	await api.db.insert(mediaExternalIds).values({ mediaId, provider, externalId });
 }
 
 async function track(
@@ -148,6 +157,50 @@ describe('GET /api/v1/library', () => {
 
 		expect(JSON.stringify(asAlice)).not.toContain('m3');
 		expect(JSON.stringify(asBob)).not.toContain('m2');
+	});
+
+	it('returns each title’s imdb alias, and null for a title that has none', async () => {
+		await seedOverlappingLibraries();
+		await alias('m1', 'tmdb', 'tmdb/movie/603');
+		await alias('m1', 'imdb', 'tt0133093');
+		await alias('m2', 'tmdb', 'tmdb/tv/1396');
+
+		const page = await getPage(api.alice.token);
+		const byId = new Map(page.entries.map((entry) => [entry.media.id, entry]));
+
+		expect(byId.get('m1')?.imdbId).toBe('tt0133093');
+		// Present in the page even though it has no imdb alias: a missing field would read as "not yet
+		// resolved" to a client that cannot tell the two apart.
+		expect(byId.get('m2')).toHaveProperty('imdbId', null);
+	});
+
+	it('keeps the newest-first order when the imdb alias is joined in', async () => {
+		await seedOverlappingLibraries();
+		await alias('m1', 'imdb', 'tt0133093');
+		await alias('m2', 'imdb', 'tt0944947');
+
+		const page = await getPage(api.alice.token);
+
+		expect(page.entries.map((entry) => entry.media.id)).toEqual(['m2', 'm1']);
+		expect(page.entries.map((entry) => entry.imdbId)).toEqual(['tt0944947', 'tt0133093']);
+	});
+
+	it('pages a second page correctly with aliases joined', async () => {
+		await seedOverlappingLibraries();
+		await alias('m1', 'imdb', 'tt0133093');
+		await alias('m2', 'imdb', 'tt0944947');
+
+		const first = await getPage(api.alice.token, '?limit=1');
+		expect(first.entries.map((entry) => entry.media.id)).toEqual(['m2']);
+		expect(first.nextCursor).not.toBeNull();
+
+		const second = await getPage(
+			api.alice.token,
+			`?limit=1&cursor=${encodeURIComponent(first.nextCursor!)}`
+		);
+		expect(second.entries.map((entry) => entry.media.id)).toEqual(['m1']);
+		expect(second.entries[0].imdbId).toBe('tt0133093');
+		expect(second.nextCursor).toBeNull();
 	});
 
 	it('pages with limit and continues from the returned cursor', async () => {

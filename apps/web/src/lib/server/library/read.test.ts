@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createTestDb } from '#lib/server/db/test-db.js';
-import { episodeWatches, media, tracking, users } from '#lib/server/db/schema.js';
+import { episodeWatches, media, mediaExternalIds, tracking, users } from '#lib/server/db/schema.js';
 import { episodeKey, trackingKey } from '#lib/sync/events.js';
 import { InvalidLibraryCursorError, LIBRARY_PAGE_MAX, readLibraryPage } from './read';
 
@@ -30,6 +30,15 @@ async function seedMedia(
 		posterPath: '/poster.jpg',
 		...over
 	});
+}
+
+async function alias(
+	db: Db,
+	mediaId: string,
+	provider: 'tmdb' | 'imdb',
+	externalId: string
+): Promise<void> {
+	await db.insert(mediaExternalIds).values({ mediaId, provider, externalId });
 }
 
 async function track(
@@ -216,6 +225,42 @@ describe('readLibraryPage', () => {
 			{ season: 1, episode: 2, watched: true },
 			{ season: 2, episode: 1, watched: false }
 		]);
+	});
+
+	it('carries the title’s imdb alias, and null when only a tmdb one is stored', async () => {
+		const db = createTestDb();
+		await seed(db);
+		await seedMedia(db, 'aliased');
+		await seedMedia(db, 'unaliased');
+		await alias(db, 'aliased', 'tmdb', 'tmdb/movie/603');
+		await alias(db, 'aliased', 'imdb', 'tt0133093');
+		await alias(db, 'unaliased', 'tmdb', 'tmdb/movie/604');
+		await track(db, U1, 'aliased');
+		await track(db, U1, 'unaliased');
+
+		const byMedia = new Map(
+			(await readLibraryPage(db, U1)).entries.map((entry) => [entry.media.id, entry])
+		);
+
+		// `null`, not an absent key: a caller keys its own vocabulary on this field.
+		expect(byMedia.get('aliased')?.imdbId).toBe('tt0133093');
+		expect(byMedia.get('unaliased')).toHaveProperty('imdbId', null);
+	});
+
+	it('returns each title once, however many aliases the join matches', async () => {
+		const db = createTestDb();
+		await seed(db);
+		for (const id of ['m1', 'm2', 'm3']) {
+			await seedMedia(db, id);
+			await alias(db, id, 'tmdb', `tmdb/${id}`);
+			await alias(db, id, 'imdb', `tt-${id}`);
+			await track(db, U1, id, { addedAt: new Date(ADDED + Number(id.slice(1)) * 1000) });
+		}
+
+		const page = await readLibraryPage(db, U1);
+
+		expect(page.entries.map((entry) => entry.media.id)).toEqual(['m3', 'm2', 'm1']);
+		expect(page.entries.map((entry) => entry.imdbId)).toEqual(['tt-m3', 'tt-m2', 'tt-m1']);
 	});
 
 	it('caps the page size at LIBRARY_PAGE_MAX', async () => {
