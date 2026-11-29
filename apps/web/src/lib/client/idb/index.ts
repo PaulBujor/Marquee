@@ -12,6 +12,7 @@ export type {
 	ClientTracking,
 	ClientEpisodeWatch,
 	ClientMediaLink,
+	HistoryBackfill,
 	MarqueeDatabase
 } from './db';
 export {
@@ -73,6 +74,8 @@ export {
 	setLastSyncAt,
 	getLastFullMediaCheck,
 	setLastFullMediaCheck,
+	getHistoryBackfill,
+	setHistoryBackfill,
 	getRecentSearches,
 	addRecentSearch,
 	clearRecentSearches

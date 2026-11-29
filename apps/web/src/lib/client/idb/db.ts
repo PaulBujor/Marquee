@@ -97,6 +97,15 @@ export interface MediaImages {
 	updatedAt: number;
 }
 
+/**
+ * Where the backfill of the pulled log got to: `cursor` is the server sequence reached, `done` is set
+ * once the log was drained — so an interrupted run resumes instead of restarting.
+ */
+export interface HistoryBackfill {
+	cursor: number;
+	done: boolean;
+}
+
 export interface MetaValues {
 	deviceId: string;
 	cursor: number;
@@ -104,6 +113,8 @@ export interface MetaValues {
 	lastSyncAt: number;
 	/** Epoch ms; lets the cadence survive a PWA relaunch. */
 	lastFullMediaCheck: number;
+	/** One-time fill of the local log from the account's server-side history. */
+	historyBackfill: HistoryBackfill;
 	recentSearches: string[];
 }
 export type MetaKey = keyof MetaValues;
