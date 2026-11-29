@@ -37,6 +37,14 @@ export function problem(
 	});
 }
 
+/** 429 with the `Retry-After` a client must honour — a header `error()` can't carry, hence `problem()`. */
+export function tooManyRequests(retryAfterSec: number, detail: string): Response {
+	return problem(429, 'Too many requests', {
+		detail,
+		headers: { 'Retry-After': String(retryAfterSec) }
+	});
+}
+
 export function zodProblem(error: ZodError, title = 'Validation failed'): Response {
 	const errors: ProblemFieldError[] = error.issues.map((issue) => ({
 		field: issue.path.join('.') || '(root)',

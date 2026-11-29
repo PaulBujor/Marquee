@@ -74,3 +74,64 @@ export function slidingWindow(
 	kept.push(now);
 	return { result: { limited: false, retryAfterSec: 0 }, kept };
 }
+
+/**
+ * Budgets for the two sync channels, counted in **events** rather than requests: one request may
+ * carry `SYNC_MAX_PUSH` (1,000) of them, so a request window bounds nothing that costs D1 or TMDB
+ * work. Two windows because a patient client can stay under a minute and still drain the database.
+ *
+ * 2,000/minute and 20,000/hour: the largest legitimate push is 1,000 events and a whole bulk-marked
+ * season is ~766, so two of either still fit a minute; a 3,000-event restore completes over a couple
+ * of minutes, and an hourly 20,000 is ten times that restore — generous for any real client, tight
+ * enough that a runaway client can't keep writing at full tilt for an hour.
+ */
+const SYNC_EVENT_WINDOWS = [
+	{ windowMs: 60_000, max: 2_000 },
+	{ windowMs: 3_600_000, max: 20_000 }
+] as const;
+
+interface Charge {
+	at: number;
+	count: number;
+}
+const syncEventCharges = new Map<string, Charge[]>();
+
+export interface SyncEventBudgetResult {
+	limited: boolean;
+	/** Seconds until the window that overflowed frees enough for the next push; 0 when not limited. */
+	retryAfterSec: number;
+}
+
+/**
+ * Charges `count` events to a user's minute and hour budgets — to both, or to neither: a push over
+ * either is rejected whole before anything is written, and the client replays that same batch (event
+ * ids make the replay idempotent). Best-effort per isolate, like every window in this module.
+ */
+export function syncEventBudget(
+	userId: string,
+	count: number,
+	now = Date.now()
+): SyncEventBudgetResult {
+	if (count <= 0) return { limited: false, retryAfterSec: 0 };
+
+	const longestWindowMs = SYNC_EVENT_WINDOWS[1].windowMs;
+	const charges = (syncEventCharges.get(userId) ?? []).filter((c) => now - c.at < longestWindowMs);
+
+	for (const { windowMs, max } of SYNC_EVENT_WINDOWS) {
+		const inWindow = charges.filter((c) => now - c.at < windowMs);
+		const used = inWindow.reduce((sum, c) => sum + c.count, 0);
+		if (used + count <= max) continue;
+
+		// Only the oldest charge can free space, and only by ageing out of this window.
+		const oldest = Math.min(...inWindow.map((c) => c.at));
+		syncEventCharges.set(userId, charges);
+		return {
+			limited: true,
+			retryAfterSec: Math.max(1, Math.ceil((oldest + windowMs - now) / 1000))
+		};
+	}
+
+	charges.push({ at: now, count });
+	syncEventCharges.set(userId, charges);
+	return { limited: false, retryAfterSec: 0 };
+}

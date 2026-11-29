@@ -4,11 +4,11 @@ import { events as eventsTable } from '#lib/server/db/schema.js';
 import { applyEvents } from '#lib/server/sync/projection.js';
 import type { EventEnvelope, ServerEvent } from '#lib/sync/events.js';
 import { syncRequestSchema, SYNC_PAGE_SIZE, type SyncResponse } from '#lib/sync/protocol.js';
-import { problem, zodProblem } from '#lib/server/http/problem.js';
-import { slidingWindow } from '#lib/server/http/rate-limit.js';
+import { problem, tooManyRequests, zodProblem } from '#lib/server/http/problem.js';
+import { slidingWindow, syncEventBudget } from '#lib/server/http/rate-limit.js';
 import type { RequestHandler } from './$types';
 
-/** Best-effort per-isolate defense-in-depth: Cloudflare's edge rate limiting is the real backstop. */
+/** Cheap pre-parse cap on a flood of tiny requests; the event budget below is what bounds the work. */
 const SYNC_RATE_WINDOW_MS = 60_000;
 const SYNC_RATE_MAX = 60;
 const syncHits = new Map<string, number[]>();
@@ -17,7 +17,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 	if (!locals.user) error(401, 'Unauthorized');
 	if (!locals.db) error(503, 'Service unavailable');
 
-	// Bare 429: `error()` can't attach the `Retry-After` header, and the hint must stay HTTP-level.
 	const { result, kept } = slidingWindow(
 		syncHits.get(locals.user.id) ?? [],
 		Date.now(),
@@ -27,10 +26,10 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 	if (kept.length === 0) syncHits.delete(locals.user.id);
 	else syncHits.set(locals.user.id, kept);
 	if (result.limited)
-		return new Response(null, {
-			status: 429,
-			headers: { 'Retry-After': String(result.retryAfterSec) }
-		});
+		return tooManyRequests(
+			result.retryAfterSec,
+			'Too many sync requests. Retry the same batch after the delay.'
+		);
 
 	// Every issue comes back in one problem+json rather than failing on the first.
 	const raw: unknown = await request.json().catch(() => undefined);
@@ -39,6 +38,15 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 	const parsed = syncRequestSchema.safeParse(raw);
 	if (!parsed.success) return zodProblem(parsed.error);
 	const { cursor, events } = parsed.data;
+
+	// Charged by events, and before any write: an over-budget push is rejected whole (no partial
+	// apply), so the client can replay the identical batch and the idempotent apply stays correct.
+	const budget = syncEventBudget(locals.user.id, events.length);
+	if (budget.limited)
+		return tooManyRequests(
+			budget.retryAfterSec,
+			'Too many events pushed. Retry the same batch after the delay.'
+		);
 
 	await applyEvents(locals.db, locals.user.id, { surface: 'app' }, events as EventEnvelope[]);
 
