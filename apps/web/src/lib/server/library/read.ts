@@ -2,7 +2,7 @@
 import { and, desc, eq, inArray, lt, or } from 'drizzle-orm';
 import { chunkIds } from '#lib/server/db/chunk.js';
 import type { createDb } from '#lib/server/db/index.js';
-import { episodeWatches, media, tracking } from '#lib/server/db/schema.js';
+import { episodeWatches, media, mediaExternalIds, tracking } from '#lib/server/db/schema.js';
 import type { MediaProvider, TrackingStatus } from '#lib/sync/events.js';
 
 type Db = ReturnType<typeof createDb>;
@@ -28,6 +28,12 @@ export interface LibraryEpisode {
 }
 
 export interface LibraryEntry {
+	/**
+	 * IMDb id (`tt…`) of the title, from the alias table, or null when no alias is stored for it. Never
+	 * omitted: a caller keys its own vocabulary on it, so "no alias" has to be distinguishable from "a
+	 * server that predates this field".
+	 */
+	imdbId: string | null;
 	tracking: {
 		mediaId: string;
 		status: TrackingStatus;
@@ -107,7 +113,7 @@ type EntryRow = { id: string } & Pick<
 	Pick<
 		typeof media.$inferSelect,
 		'type' | 'title' | 'year' | 'posterPath' | 'provider' | 'externalId'
-	>;
+	> & { imdbId: string | null };
 
 /** One select shape for both reads, so a paged entry and a single entry can never drift apart. */
 const entryColumns = {
@@ -127,11 +133,23 @@ const entryColumns = {
 	year: media.year,
 	posterPath: media.posterPath,
 	provider: media.provider,
-	externalId: media.externalId
+	externalId: media.externalId,
+	imdbId: mediaExternalIds.externalId
 };
+
+/**
+ * The tracking row's IMDb alias. It joins on the alias table's primary key `(media_id, provider)`, so it
+ * matches at most one row: the projection widens, but no tracking row is ever duplicated and the page
+ * cursor walks the same rows in the same order.
+ */
+const imdbAlias = and(
+	eq(mediaExternalIds.mediaId, tracking.mediaId),
+	eq(mediaExternalIds.provider, 'imdb')
+);
 
 function toEntry(row: EntryRow, watches: LibraryEpisode[]): LibraryEntry {
 	return {
+		imdbId: row.imdbId,
 		tracking: {
 			mediaId: row.mediaId,
 			status: row.status,
@@ -209,6 +227,7 @@ export async function readLibraryPage(
 		.select(entryColumns)
 		.from(tracking)
 		.innerJoin(media, eq(media.id, tracking.mediaId))
+		.leftJoin(mediaExternalIds, imdbAlias)
 		.where(and(eq(tracking.userId, userId), after))
 		.orderBy(desc(tracking.addedAt), desc(tracking.id))
 		.limit(limit + 1);
@@ -249,6 +268,7 @@ export async function readLibraryEntry(
 		.select(entryColumns)
 		.from(tracking)
 		.innerJoin(media, eq(media.id, tracking.mediaId))
+		.leftJoin(mediaExternalIds, imdbAlias)
 		.where(and(eq(tracking.userId, userId), eq(tracking.mediaId, mediaId)))
 		.limit(1);
 	if (!row) return null;
