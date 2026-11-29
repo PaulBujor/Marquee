@@ -1,14 +1,7 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
 	import { resolve } from '$app/paths';
-	import { Button, buttonVariants } from '#lib/components/ui/button/index.js';
+	import { buttonVariants } from '#lib/components/ui/button/index.js';
 	import * as Card from '#lib/components/ui/card/index.js';
-	import { haptics } from '#lib/client/history/haptics.svelte.js';
-
-	// `navigator.vibrate` is absent on iOS and unreliable on desktop, so the toggle only appears
-	// where it does something — read after mount so SSR and hydration agree.
-	let canTick = $state(false);
-	onMount(() => (canTick = haptics.supported));
 </script>
 
 <Card.Root>
@@ -23,15 +16,5 @@
 		<a href={resolve('/history')} class={buttonVariants({ variant: 'outline' })}
 			>Rewind the library</a
 		>
-		{#if canTick}
-			<Button
-				variant="outline"
-				size="sm"
-				aria-pressed={haptics.enabled}
-				onclick={() => haptics.set(!haptics.enabled)}
-			>
-				Ticks {haptics.enabled ? 'on' : 'off'}
-			</Button>
-		{/if}
 	</Card.Content>
 </Card.Root>
