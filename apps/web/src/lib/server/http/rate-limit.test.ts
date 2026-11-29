@@ -1,7 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { actorRateLimitKey, rateLimitKey, slidingWindow, withinRateLimit } from './rate-limit';
+import {
+	actorRateLimitKey,
+	rateLimitKey,
+	slidingWindow,
+	syncEventBudget,
+	withinRateLimit
+} from './rate-limit';
 
 describe('slidingWindow', () => {
 	it('allows hits under the cap and appends each to the kept list', () => {
@@ -35,6 +41,57 @@ describe('slidingWindow', () => {
 		const { result } = slidingWindow([1000, 1000, 1000], 60_500, 60_000, 3);
 		expect(result.limited).toBe(true);
 		expect(result.retryAfterSec).toBe(1);
+	});
+});
+
+describe('syncEventBudget', () => {
+	const T = Date.UTC(2026, 0, 1);
+
+	it('lets a full SYNC_MAX_PUSH through', () => {
+		expect(syncEventBudget('budget:a', 1_000, T)).toEqual({ limited: false, retryAfterSec: 0 });
+	});
+
+	it('charges nothing for a pull-only call', () => {
+		expect(syncEventBudget('budget:b', 0, T).limited).toBe(false);
+		// and the no-op must not have narrowed the budget either
+		expect(syncEventBudget('budget:b', 2_000, T).limited).toBe(false);
+	});
+
+	it('lets two full pushes through in one minute', () => {
+		expect(syncEventBudget('budget:c', 1_000, T).limited).toBe(false);
+		expect(syncEventBudget('budget:c', 1_000, T + 1_000).limited).toBe(false);
+	});
+
+	it('rejects the push that would take a user past 2,000 events in a minute', () => {
+		syncEventBudget('budget:d', 1_000, T);
+		syncEventBudget('budget:d', 1_000, T + 1_000);
+		const result = syncEventBudget('budget:d', 1, T + 2_000);
+		expect(result.limited).toBe(true);
+		// the oldest charge ages out at T + 60000, so from T + 2000 that is 58s
+		expect(result.retryAfterSec).toBe(58);
+	});
+
+	it('does not charge a rejected push', () => {
+		syncEventBudget('budget:e', 2_000, T);
+		expect(syncEventBudget('budget:e', 1_000, T + 1_000).limited).toBe(true);
+		// the rejected charge is not counted, so the window is fully available once the first one ages out
+		expect(syncEventBudget('budget:e', 2_000, T + 60_000).limited).toBe(false);
+	});
+
+	it('rejects on the hourly window while the minute window has room', () => {
+		// 20 × 1,000 spread 61s apart: never more than one push in a minute, 20,000 over ~20 minutes.
+		for (let i = 0; i < 20; i++) {
+			expect(syncEventBudget('budget:f', 1_000, T + i * 61_000).limited).toBe(false);
+		}
+		const result = syncEventBudget('budget:f', 1, T + 20 * 61_000);
+		expect(result.limited).toBe(true);
+		// the oldest charge (at T) ages out of the hour at T + 3600000 → 2,380s from T + 1,220,000
+		expect(result.retryAfterSec).toBe(2_380);
+	});
+
+	it('keeps users in separate buckets', () => {
+		expect(syncEventBudget('budget:g1', 2_000, T).limited).toBe(false);
+		expect(syncEventBudget('budget:g2', 2_000, T).limited).toBe(false);
 	});
 });
 
