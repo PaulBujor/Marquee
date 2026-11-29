@@ -7,7 +7,22 @@
 	import { SETTINGS_SECTIONS, sectionSummary } from '#lib/settings/sections.js';
 	import { notifications } from '#lib/state/notifications.svelte.js';
 	import ChevronRightIcon from '@lucide/svelte/icons/chevron-right';
+	import BellIcon from '@lucide/svelte/icons/bell';
+	import DatabaseIcon from '@lucide/svelte/icons/database';
+	import PaletteIcon from '@lucide/svelte/icons/palette';
+	import ShieldCheckIcon from '@lucide/svelte/icons/shield-check';
+	import UserIcon from '@lucide/svelte/icons/user';
+	import type { Component } from 'svelte';
 	import type { PageData } from './$types';
+
+	/** Kept out of `sections.ts` so that module stays pure (and testable outside a browser). */
+	const ICONS: Record<string, Component> = {
+		account: UserIcon,
+		security: ShieldCheckIcon,
+		notifications: BellIcon,
+		data: DatabaseIcon,
+		appearance: PaletteIcon
+	};
 
 	let { data }: { data: PageData } = $props();
 
@@ -35,11 +50,20 @@
 		<ul class="flex flex-col gap-2">
 			{#each SETTINGS_SECTIONS as section (section.slug)}
 				{@const summary = sectionSummary(section.slug, summaryState)}
+				{@const Icon = ICONS[section.slug]}
 				<li>
 					<a
 						href={resolve(section.href)}
 						class="flex items-center gap-3 rounded-xl border border-border bg-card px-4 py-3 text-card-foreground transition-colors hover:bg-accent/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
 					>
+						{#if Icon}
+							<span
+								class="grid size-9 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground"
+								aria-hidden="true"
+							>
+								<Icon class="size-5" />
+							</span>
+						{/if}
 						<span class="min-w-0 flex-1">
 							<span class="block text-sm font-medium">{section.title}</span>
 							<span class="block text-sm text-muted-foreground">{section.description}</span>
