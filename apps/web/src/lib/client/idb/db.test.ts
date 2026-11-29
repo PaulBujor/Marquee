@@ -73,6 +73,37 @@ describe('openDb upgrade', () => {
 		expect(await db.get('tracking', 'keep-me')).toMatchObject({ status: 'watching' });
 	});
 
+	it('adds the log window indexes to an events store that predates them', async () => {
+		const user = 'db-upgrade-index-user';
+		const name = `marquee-${user}`;
+
+		// v5: the events store exists with only the two indexes it had before the windowed reads, so
+		// the upgrade has to add to a store it did not create.
+		const v5 = await openDB(name, 5, {
+			upgrade(db) {
+				const events = db.createObjectStore('events', { keyPath: 'id' });
+				events.createIndex('by_synced', 'synced');
+				events.createIndex('by_clientCreatedAt', 'clientCreatedAt');
+			}
+		});
+		const kept: OutboxEvent = {
+			...createEvent('tracking.added', 'agg-index', { status: 'watching' }, DEVICE),
+			synced: 1
+		};
+		await v5.put('events', kept);
+		v5.close();
+
+		setActiveUser(user);
+		const db = await openDb();
+
+		const store = db.transaction('events').store;
+		expect(store.indexNames.contains('by_time')).toBe(true);
+		expect(store.indexNames.contains('by_entity_time')).toBe(true);
+		// The rewind page seeks by these; the rows it walks must survive the upgrade.
+		expect(await db.getAllFromIndex('events', 'by_time')).toHaveLength(1);
+		expect(await db.getAllFromIndex('events', 'by_entity_time')).toHaveLength(1);
+	});
+
 	it('adds the credits store to a database created before it existed', async () => {
 		const user = 'db-upgrade-credits-user';
 		const name = `marquee-${user}`;
