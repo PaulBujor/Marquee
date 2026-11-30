@@ -3,54 +3,23 @@
  * requests its addon client makes to us.
  *
  * Shapes follow stremio-core's own source (`src/types/api/{request,response}.rs`,
- * `src/types/library/library_item.rs`). Where a field's wire name is still unconfirmed
- * that is called out inline — the spike against a real account is what settles it.
+ * `src/types/library/library_item.rs`), as declared by the account client. Where a field's wire
+ * name is still unconfirmed that is called out inline — the spike against a real account is what
+ * settles it.
  */
 import watchedBitfieldPackage from 'stremio-watched-bitfield';
+import type { LibraryItem, LibraryItemState } from '../stremio';
+
+// Re-exported from the client, so a fixture never drifts from the shape the bridge itself reads.
+export type {
+	LibraryItem,
+	LibraryItemBehaviorHints,
+	LibraryItemState,
+	LibraryItemType
+} from '../stremio';
 
 /** Stremio's answer when the account has sync turned off — including for an unknown key. */
 const SYNC_DISABLED = { code: 5992, message: 'Sync disabled' } as const;
-
-export type LibraryItemType = 'movie' | 'series' | 'channel' | 'tv';
-
-export interface LibraryItemState {
-	lastWatched?: string;
-	timeWatched?: number;
-	timeOffset?: number;
-	overallTimeWatched?: number;
-	timesWatched?: number;
-	flaggedWatched?: number;
-	duration?: number;
-	/** The last video played. `video_id` on the wire — snake_case, as Stremio actually sends it. */
-	video_id: string;
-	/** Serialized watched bitfield — build it with `watchedBitfield()`, never by hand. */
-	watched: string;
-	lastVidReleased?: string;
-	noNotif?: boolean;
-	/** Present on items played from the player, even movies. */
-	season?: number;
-	episode?: number;
-}
-
-export interface LibraryItemBehaviorHints {
-	defaultVideoId?: string;
-	featuredVideoId?: string;
-	hasScheduledVideos: boolean;
-}
-
-export interface LibraryItem {
-	_id: string;
-	name: string;
-	type: LibraryItemType;
-	poster?: string;
-	posterShape?: 'poster' | 'landscape' | 'square';
-	removed: boolean;
-	temp: boolean;
-	_ctime?: string;
-	_mtime?: string;
-	state: LibraryItemState;
-	behaviorHints?: LibraryItemBehaviorHints;
-}
 
 /** `videoId` is the ergonomic option name; the wire field it fills is `video_id`. */
 type StateOverrides = Partial<Omit<LibraryItemState, 'watched' | 'video_id'>> & {

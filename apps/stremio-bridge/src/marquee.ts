@@ -67,6 +67,11 @@ export interface LibraryBatchResult {
  * vocabulary. The full shape — every timestamp, the title, the cursor — is apps/web's.
  */
 export interface LibraryEntry {
+	/**
+	 * The title's IMDb alias, or null when none is stored. Never omitted: it is the only address
+	 * Stremio has, so "no alias" has to be distinguishable from a field the reader did not get.
+	 */
+	imdbId: string | null;
 	tracking: { mediaId: string; status: TrackingStatus; removed: boolean };
 	media: { id: string; type: MediaType };
 	/** Null for movies. `watched: false` rows are kept: an un-watch is a state, not an absence. */

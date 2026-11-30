@@ -5,6 +5,7 @@ import {
 	DAILY_FLOOR_MS,
 	NUDGE_MS,
 	STATUS_VERSION,
+	ZERO_COUNTS,
 	afterRun,
 	coalescedAlarmAt,
 	rearmDelayMs,
@@ -82,6 +83,7 @@ describe('statusFrom', () => {
 			version: STATUS_VERSION,
 			lastRunAt: null,
 			lastAppliedAt: null,
+			lastCounts: null,
 			consecutiveFailures: 0,
 			lastError: null
 		});
@@ -92,11 +94,23 @@ describe('statusFrom', () => {
 			version: STATUS_VERSION,
 			lastRunAt: '2026-01-01T00:00:00ISO',
 			lastAppliedAt: '2026-01-02T00:00:00ISO',
+			lastCounts: { applied: 3, conflicted: 1, skipped: 2 },
 			consecutiveFailures: 2,
 			lastError: 'stremio said no'
 		};
 
 		expect(statusFrom(stored)).toEqual(stored);
+	});
+
+	// A counts object that is not three non-negative numbers is dropped whole, rather than shown as a
+	// partial pass that never happened.
+	it.each([
+		[{ applied: 1 }],
+		[{ applied: -1, conflicted: 0, skipped: 0 }],
+		[{ applied: '1', conflicted: 0, skipped: 0 }],
+		['counts']
+	])('drops an unreadable counts object (%o)', (lastCounts) => {
+		expect(statusFrom({ lastCounts }).lastCounts).toBeNull();
 	});
 
 	// Storage is not a trust boundary we control: whatever is in the key, the status page and the
@@ -112,6 +126,7 @@ describe('statusFrom', () => {
 			version: STATUS_VERSION,
 			lastRunAt: null,
 			lastAppliedAt: null,
+			lastCounts: null,
 			consecutiveFailures: 0,
 			lastError: null
 		});
@@ -122,19 +137,21 @@ describe('afterRun', () => {
 	const previous = statusFrom({ consecutiveFailures: 2, lastError: 'earlier', lastRunAt: 'old' });
 
 	it('records a success and forgets the failures before it', () => {
-		const status = afterRun(previous, 'now-ish', null);
+		const counts = { applied: 2, conflicted: 1, skipped: 3 };
+		const status = afterRun(previous, 'now-ish', null, counts);
 
 		expect(status).toEqual({
 			version: STATUS_VERSION,
 			lastRunAt: 'now-ish',
-			lastAppliedAt: null,
+			lastAppliedAt: 'now-ish',
+			lastCounts: counts,
 			consecutiveFailures: 0,
 			lastError: null
 		});
 	});
 
 	it('records a failure and counts it toward the next backoff', () => {
-		const status = afterRun(previous, 'now-ish', 'stremio said no');
+		const status = afterRun(previous, 'now-ish', 'stremio said no', ZERO_COUNTS);
 
 		expect(status.consecutiveFailures).toBe(3);
 		expect(status.lastError).toBe('stremio said no');
@@ -143,9 +160,14 @@ describe('afterRun', () => {
 
 	// `lastAppliedAt` belongs to the pass that applied something, not to every pass.
 	it('leaves the last applied time alone', () => {
-		const applied = statusFrom({ lastAppliedAt: 'yesterday' });
+		const applied = statusFrom({
+			lastAppliedAt: 'yesterday',
+			lastCounts: { applied: 1, conflicted: 0, skipped: 0 }
+		});
 
-		expect(afterRun(applied, 'now-ish', null).lastAppliedAt).toBe('yesterday');
-		expect(afterRun(applied, 'now-ish', 'boom').lastAppliedAt).toBe('yesterday');
+		expect(afterRun(applied, 'now-ish', null, ZERO_COUNTS).lastAppliedAt).toBe('yesterday');
+		expect(
+			afterRun(applied, 'now-ish', 'boom', { applied: 1, conflicted: 0, skipped: 0 }).lastAppliedAt
+		).toBe('now-ish');
 	});
 });
