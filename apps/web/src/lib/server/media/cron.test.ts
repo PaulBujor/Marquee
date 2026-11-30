@@ -4,6 +4,7 @@ import { media } from '#lib/server/db/schema.js';
 import { seedMediaId } from '#lib/sync/events.js';
 import { createMemoryQueue } from '#lib/server/queue/memory.js';
 import { ENQUEUE_MAX, enqueueStaleMedia } from './cron';
+import { SHOW_RECHECK_MS } from './hydrate';
 import type { MediaRefreshMessage } from './refresh-consumer';
 
 const T0 = Date.UTC(2026, 6, 24);
@@ -18,6 +19,7 @@ async function seedMedia(
 		releaseDate?: string | null;
 		status?: string | null;
 		unavailableAt?: Date | null;
+		refreshedAt?: number;
 	}
 ) {
 	await db.insert(media).values({
@@ -32,7 +34,7 @@ async function seedMedia(
 		status: over.status ?? null,
 		unavailableAt: over.unavailableAt ?? null,
 		version: 1,
-		refreshedAt: 0
+		refreshedAt: over.refreshedAt ?? 0
 	});
 }
 
@@ -40,7 +42,13 @@ describe('enqueueStaleMedia', () => {
 	it('enqueues in-production shows + unreleased movies (skips finished shows + released movies)', async () => {
 		const db = createTestDb();
 		await seedMedia(db, 'show/1', { type: 'show', inProduction: true });
-		await seedMedia(db, 'show/2', { type: 'show', inProduction: false });
+		// Just refreshed: a finished show is only re-checked once it is older than the re-check window.
+		await seedMedia(db, 'show/2', {
+			type: 'show',
+			inProduction: false,
+			status: 'Ended',
+			refreshedAt: T0 - 1000
+		});
 		await seedMedia(db, 'movie/3', { type: 'movie', releaseDate: null });
 		await seedMedia(db, 'movie/4', { type: 'movie', releaseDate: '2027-01-01' });
 		await seedMedia(db, 'movie/5', { type: 'movie', releaseDate: '2020-01-01' });
@@ -67,6 +75,13 @@ describe('enqueueStaleMedia', () => {
 		});
 		await seedMedia(db, 'movie/22', { type: 'movie', releaseDate: null, unavailableAt });
 		await seedMedia(db, 'movie/23', { type: 'movie', releaseDate: '2027-01-01', unavailableAt });
+		await seedMedia(db, 'show/24', {
+			type: 'show',
+			inProduction: false,
+			status: 'Ended',
+			refreshedAt: T0 - SHOW_RECHECK_MS,
+			unavailableAt
+		});
 		const queue = createMemoryQueue<MediaRefreshMessage>();
 
 		expect(await enqueueStaleMedia(db, queue, T0)).toEqual({
@@ -79,8 +94,13 @@ describe('enqueueStaleMedia', () => {
 
 	it('returns zeroes and enqueues nothing when nothing is unsettled', async () => {
 		const db = createTestDb();
-		await seedMedia(db, 'show/8', { type: 'show', inProduction: false });
-		await seedMedia(db, 'movie/9', { type: 'movie', releaseDate: '2020-01-01' });
+		await seedMedia(db, 'show/8', {
+			type: 'show',
+			inProduction: false,
+			status: 'Ended',
+			refreshedAt: T0 - 1000
+		});
+		await seedMedia(db, 'movie/9', { type: 'movie', releaseDate: '2020-01-01', refreshedAt: T0 });
 		const queue = createMemoryQueue<MediaRefreshMessage>();
 
 		expect(await enqueueStaleMedia(db, queue, T0)).toEqual({
@@ -103,6 +123,60 @@ describe('enqueueStaleMedia', () => {
 		const result = await enqueueStaleMedia(db, queue, T0);
 		expect(result.scanned).toBe(1);
 		expect(result.queued).toBe(1);
+	});
+
+	it('re-checks a finished show that has not been pulled inside the window', async () => {
+		const db = createTestDb();
+		// The stale-season case: cached as `Ended` when it only had season 1, then TMDB added season 2.
+		await seedMedia(db, 'show/60', {
+			type: 'show',
+			inProduction: false,
+			status: 'Ended',
+			refreshedAt: T0 - SHOW_RECHECK_MS
+		});
+		const queue = createMemoryQueue<MediaRefreshMessage>();
+
+		const result = await enqueueStaleMedia(db, queue, T0);
+
+		expect(result).toEqual({ scanned: 1, queued: 1, capped: false });
+		expect(queue.items).toEqual([{ provider: 'tmdb', externalId: 'show/60' }]);
+	});
+
+	it('does not re-enqueue a finished show refreshed yesterday', async () => {
+		const db = createTestDb();
+		await seedMedia(db, 'show/61', {
+			type: 'show',
+			inProduction: false,
+			status: 'Ended',
+			refreshedAt: T0 - 86_400_000
+		});
+		const queue = createMemoryQueue<MediaRefreshMessage>();
+
+		expect(await enqueueStaleMedia(db, queue, T0)).toEqual({
+			scanned: 0,
+			queued: 0,
+			capped: false
+		});
+	});
+
+	it('caps the long-stale branch per query, not on the merged result', async () => {
+		const db = createTestDb();
+		for (let i = 0; i < 7; i++) {
+			await seedMedia(db, `show/${2000 + i}`, {
+				type: 'show',
+				inProduction: false,
+				status: 'Ended',
+				refreshedAt: T0 - SHOW_RECHECK_MS - i
+			});
+		}
+		const queue = createMemoryQueue<MediaRefreshMessage>();
+
+		const result = await enqueueStaleMedia(db, queue, T0, false, 5);
+
+		expect(result.queued).toBe(5);
+		expect(result.capped).toBe(true);
+		// `max + 1` per branch, so the overflow is visible without counting the whole catalog.
+		expect(result.scanned).toBe(6);
 	});
 
 	it('counts a show matching both show branches once', async () => {

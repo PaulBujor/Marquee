@@ -24,6 +24,17 @@ type TmdbHydrator = Pick<TmdbClient, 'getDetails' | 'getSeason'>;
 /** How long an unsettled title's cache (airing show / unreleased movie) is trusted before a re-pull (12h). */
 export const AIRING_TTL_MS = 12 * 60 * 60 * 1000;
 
+/**
+ * How long a show's cache is trusted once it looks finished (30 days).
+ *
+ * TMDB can flip an `Ended` show back to `Returning Series` when it adds a season, and only a fresh pull
+ * sees that — with no re-check, a finished show keeps its old episode set (and its stale `inProduction`)
+ * forever, so it never reaches Continue Watching. 30 days bounds the extra load to roughly a thirtieth of
+ * the show catalog per day through the existing refresh queue, a small fraction of a normal sweep, while
+ * anything longer leaves a returning show missing from Continue Watching for weeks.
+ */
+export const SHOW_RECHECK_MS = 30 * 24 * 60 * 60 * 1000;
+
 // `in_production` is the primary signal; these catch a show between seasons where it has flipped false.
 export const AIRING_STATUSES = ['Returning Series', 'In Production', 'Planned', 'Pilot'] as const;
 const AIRING_STATUS_SET = new Set<string>(AIRING_STATUSES);
@@ -54,6 +65,8 @@ export function needsRefresh(row: Media, now: number): boolean {
 	if (row.refreshedAt === 0) return true;
 	if (now - row.refreshedAt <= AIRING_TTL_MS) return false;
 	if (row.type === 'movie') return movieUnreleased(row.releaseDate, now);
+	// A show's airing flags are only as fresh as its last pull, so "finished" alone can't retire it.
+	if (now - row.refreshedAt >= SHOW_RECHECK_MS) return true;
 	return row.inProduction === true || AIRING_STATUS_SET.has(row.status ?? '');
 }
 
