@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { newHandle, readBridge, writeBridge, type BridgeRecord } from './bridges';
 import { MAX_DELIVERY_ATTEMPTS, consume, deliver } from './queue';
+import { fakeRooms } from './testing/do';
 import { memoryKv } from './testing/kv';
 import {
 	PAIRED_AT,
@@ -25,18 +26,19 @@ const record = (overrides: Partial<BridgeRecord> = {}): BridgeRecord => ({
 	...overrides
 });
 
-const env = (BRIDGES = memoryKv()): Env => ({
+const env = (BRIDGES = memoryKv(), ROOMS = fakeRooms().binding): Env => ({
 	BRIDGES,
 	INBOUND: fakeQueue().binding,
+	HANDLE_ROOM: ROOMS,
 	MARQUEE_API_URL: MARQUEE,
 	STREMIO_API_URL: STREMIO
 });
 
-async function paired(overrides: Partial<BridgeRecord> = {}) {
-	const bindings = env();
+async function paired(overrides: Partial<BridgeRecord> = {}, rooms = fakeRooms()) {
+	const bindings = env(memoryKv(), rooms.binding);
 	const handle = newHandle();
 	await writeBridge(bindings.BRIDGES, handle, record(overrides));
-	return { handle, bindings };
+	return { handle, bindings, rooms };
 }
 
 interface Call {
@@ -202,6 +204,34 @@ describe('deliver', () => {
 
 		expect(outcome).toBe('ack');
 		expect(calls).toHaveLength(0);
+	});
+
+	// The reconcile's trigger: a write of ours is a reason to run one, and the room coalesces the
+	// burst. Nothing applied means there is nothing to reconcile.
+	it('nudges the handle\u2019s room once a message applied something', async () => {
+		marqueeAnswers();
+		const { handle, bindings, rooms } = await paired();
+
+		expect(await deliver(bindings, inboundBody({ handle }))).toBe('ack');
+		expect(rooms.nudged).toEqual([handle]);
+	});
+
+	it('nudges nothing when the delivery is only going to be retried', async () => {
+		marqueeAnswers(503, { title: 'Unavailable' });
+		const { handle, bindings, rooms } = await paired();
+
+		expect(await deliver(bindings, inboundBody({ handle }))).toBe('retry');
+		expect(rooms.nudged).toEqual([]);
+	});
+
+	// A refusal changed nothing either, and a permanently failed message is never re-delivered, so
+	// a nudge here would be a pass planned for a change that does not exist.
+	it('nudges nothing when the delivery was refused for good', async () => {
+		marqueeAnswers(400, { title: 'Malformed request body' });
+		const { handle, bindings, rooms } = await paired();
+
+		expect(await deliver(bindings, inboundBody({ handle }))).toBe('ack');
+		expect(rooms.nudged).toEqual([]);
 	});
 
 	// A dead token does not heal by itself, so the record carries the failure and the configure

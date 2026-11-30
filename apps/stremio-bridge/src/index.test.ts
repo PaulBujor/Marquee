@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { newHandle, readBridge, shortHandle, writeBridge, type BridgeRecord } from './bridges';
 import worker from './index';
 import { memoryKv } from './testing/kv';
+import { fakeRooms } from './testing/do';
 import { fakeQueue, inboundBatch, inboundMessage } from './testing/queue';
 import { stremioAccountApi } from './testing/stremio';
 
@@ -21,9 +22,14 @@ const record = (overrides: Partial<BridgeRecord> = {}): BridgeRecord => ({
 	...overrides
 });
 
-const env = (BRIDGES = memoryKv(), INBOUND = fakeQueue().binding): Env => ({
+const env = (
+	BRIDGES = memoryKv(),
+	INBOUND = fakeQueue().binding,
+	ROOMS = fakeRooms().binding
+): Env => ({
 	BRIDGES,
 	INBOUND,
+	HANDLE_ROOM: ROOMS,
 	MARQUEE_API_URL: MARQUEE,
 	STREMIO_API_URL: STREMIO
 });
@@ -237,6 +243,38 @@ describe('pairing', () => {
 		expect(account.requests).toEqual([
 			{ url: `${STREMIO}/datastoreMeta`, body: { authKey: AUTH_KEY, collection: 'libraryItem' } }
 		]);
+	});
+
+	// A freshly paired bridge has never been reconciled, so the room is nudged once rather than
+	// waiting for the user's first action in Stremio.
+	it('nudges the handle\u2019s room once pairing succeeds', async () => {
+		stubServices();
+		const rooms = fakeRooms();
+		const handle = newHandle();
+
+		const res = await call(
+			`/configure/${handle}`,
+			form({ marqueeToken: TOKEN, stremioAuthKey: AUTH_KEY }),
+			env(memoryKv(), fakeQueue().binding, rooms.binding)
+		);
+
+		expect(res.status).toBe(200);
+		expect(rooms.nudged).toEqual([handle]);
+	});
+
+	it('nudges nothing when the pairing is rejected', async () => {
+		stubServices();
+		const rooms = fakeRooms();
+		const handle = newHandle();
+
+		const res = await call(
+			`/configure/${handle}`,
+			form({ marqueeToken: 'not-a-token', stremioAuthKey: AUTH_KEY }),
+			env(memoryKv(), fakeQueue().binding, rooms.binding)
+		);
+
+		expect(res.status).toBe(400);
+		expect(rooms.nudged).toEqual([]);
 	});
 
 	it('rejects a token Marquee does not accept, and stores nothing', async () => {

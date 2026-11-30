@@ -8,6 +8,7 @@
 import { type AddonAction, type MediaType, isAddonAction, isImdbId } from './addon';
 import { type BridgeRecord, isHandle, readBridge, shortHandle, writeBridge } from './bridges';
 import { type EpisodeIntent, type Intent, toIntent } from './intent';
+import { nudgeRoom } from './nudge';
 
 /** One parsed Stremio action, on its way to Marquee. */
 export interface InboundMessage {
@@ -108,6 +109,10 @@ export async function deliver(env: Env, body: InboundMessage | null | undefined)
 
 	// Back in business: a bridge that is working must not keep advertising an old rejection.
 	if (bridge.authFailedAt) await clearAuthFailed(env, body.handle, bridge);
+
+	// Only something Marquee actually wrote is a reason to reconcile: a refusal changed nothing,
+	// and a delivery that is going to be retried has not written anything yet either.
+	if (applied > 0) await nudgeRoom(env.HANDLE_ROOM, body.handle);
 
 	console.log(
 		`[queue] ${handle} ${body.id} ${body.action}: ${applied} request(s) applied${
