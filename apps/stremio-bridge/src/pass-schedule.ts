@@ -1,0 +1,95 @@
+/**
+ * The pure half of a handle's room: when its next pass runs, and what a pass records about itself.
+ *
+ * `HandleRoom` is the Durable Object around this — an alarm, a stored snapshot, a stored status —
+ * and none of that runs outside workerd. Everything a room decides is here instead, so the
+ * schedule is table-testable and the object itself only has to store and arm.
+ */
+
+/**
+ * How far ahead a nudge asks for a pass. Long enough that a burst of Stremio events coalesces into
+ * one pass, short enough that a user's change still lands while they are looking at the screen.
+ */
+export const NUDGE_MS = 30_000;
+
+/** First retry after a failed pass. Doubles per consecutive failure, so a burst can't hammer. */
+export const BACKOFF_BASE_MS = 60_000;
+
+/** Backoff ceiling: a handle that keeps failing is still tried a few times a day, not once a week. */
+export const BACKOFF_MAX_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * How long after a successful pass the alarm re-arms anyway. Outbound work has no event to rely on,
+ * so without this a lost or throttled alarm would leave a handle stuck forever; with it, the worst
+ * case is a handle that is a day stale — and its status record says so.
+ */
+export const DAILY_FLOOR_MS = 24 * 60 * 60 * 1000;
+
+/** Grows from `BACKOFF_BASE_MS` while passes keep failing, then falls back to the daily floor. */
+export function rearmDelayMs(consecutiveFailures: number): number {
+	if (consecutiveFailures <= 0) return DAILY_FLOOR_MS;
+
+	// 2 ** 1000 is Infinity, and `Math.min` sends that to the ceiling rather than past it.
+	return Math.min(BACKOFF_BASE_MS * 2 ** (consecutiveFailures - 1), BACKOFF_MAX_MS);
+}
+
+/**
+ * The alarm a nudge asks for. An alarm already inside the window is kept rather than pushed out, so
+ * a stream of events cannot postpone the pass forever; an alarm beyond it — the daily floor — is
+ * pulled in, because a nudge is fresher news than the schedule. A timestamp in the past means the
+ * pass is due now, and is kept as it is.
+ */
+export function coalescedAlarmAt(current: number | null, now: number): number {
+	const window = now + NUDGE_MS;
+
+	return current !== null && current <= window ? current : window;
+}
+
+/** The stored status record's shape. Bumped when a field changes meaning, not when one is added. */
+export const STATUS_VERSION = 1;
+
+/**
+ * What the status page shows and the alarm schedule reads back: the last pass, the last pass that
+ * applied anything, and how badly the passes have been going.
+ */
+export interface RoomStatus {
+	version: number;
+	lastRunAt: string | null;
+	lastAppliedAt: string | null;
+	consecutiveFailures: number;
+	lastError: string | null;
+}
+
+/**
+ * Whatever storage hands back, as a complete status record — a handle that has never run one, or
+ * whose record predates the current `version`, degrades to the defaults rather than to a partial
+ * object the API would then describe wrongly. `version` is written but not read: the first change
+ * that needs to migrate a record compares it.
+ */
+export function statusFrom(stored: unknown): RoomStatus {
+	const value = (stored ?? {}) as Partial<Record<keyof RoomStatus, unknown>>;
+	const text = (field: unknown): string | null => (typeof field === 'string' ? field : null);
+
+	return {
+		version: STATUS_VERSION,
+		lastRunAt: text(value.lastRunAt),
+		lastAppliedAt: text(value.lastAppliedAt),
+		consecutiveFailures:
+			typeof value.consecutiveFailures === 'number' ? value.consecutiveFailures : 0,
+		lastError: text(value.lastError)
+	};
+}
+
+/**
+ * The status after one pass. A failure counts toward the backoff and keeps the last error, a
+ * success resets both — so a room that recovers stops advertising the outage that ended.
+ */
+export function afterRun(previous: RoomStatus, ranAt: string, error: string | null): RoomStatus {
+	return {
+		...previous,
+		version: STATUS_VERSION,
+		lastRunAt: ranAt,
+		consecutiveFailures: error === null ? 0 : previous.consecutiveFailures + 1,
+		lastError: error
+	};
+}

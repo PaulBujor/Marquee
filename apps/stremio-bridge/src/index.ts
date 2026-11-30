@@ -21,7 +21,11 @@ import {
 	writeBridge
 } from './bridges';
 import { pair, renderForm, renderResult } from './configure';
+import { nudgeRoom } from './nudge';
 import { type InboundMessage, consume } from './queue';
+
+/** The Durable Object class the binding points at; the runtime instantiates it per handle. */
+export { HandleRoom } from './handle-room';
 
 /** The addon client is a browser page, so every response needs CORS — preflight included. */
 const CORS: Record<string, string> = {
@@ -175,6 +179,11 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 		...result.record,
 		createdAt: existing?.createdAt ?? result.record.createdAt
 	});
+
+	// A freshly paired bridge has never been reconciled, and waiting for the next Stremio event
+	// would leave it empty until the user happened to click something.
+	await nudgeRoom(env.HANDLE_ROOM, handle);
+
 	return renderResult(url.host, handle);
 }
 
