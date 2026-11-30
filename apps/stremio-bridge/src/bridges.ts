@@ -63,3 +63,35 @@ export async function writeBridge(
 export async function deleteBridge(kv: KVNamespace, handle: string): Promise<void> {
 	await kv.delete(key(handle));
 }
+
+/**
+ * Records that Marquee rejected the stored token, so the configure page can say so. Re-read first
+ * and checked against the pairing that was read: a record written from a stale snapshot would
+ * restore the credentials a concurrent re-pair has already replaced.
+ */
+export async function markAuthFailed(
+	kv: KVNamespace,
+	handle: string,
+	bridge: BridgeRecord
+): Promise<void> {
+	if (bridge.authFailedAt) return;
+
+	const fresh = await readBridge(kv, handle);
+	if (fresh?.createdAt !== bridge.createdAt) return;
+
+	await writeBridge(kv, handle, { ...fresh, authFailedAt: new Date().toISOString() });
+}
+
+/** Back in business: a bridge that is working must not keep advertising an old rejection. */
+export async function clearAuthFailed(
+	kv: KVNamespace,
+	handle: string,
+	bridge: BridgeRecord
+): Promise<void> {
+	const fresh = await readBridge(kv, handle);
+	if (fresh?.createdAt !== bridge.createdAt) return;
+
+	const cleared = { ...fresh };
+	delete cleared.authFailedAt;
+	await writeBridge(kv, handle, cleared);
+}

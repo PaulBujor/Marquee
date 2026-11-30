@@ -37,6 +37,7 @@ const client = (fetchImpl: typeof fetch): MarqueeClient => ({
 });
 
 const entry = (mediaId: string): LibraryEntry => ({
+	imdbId: 'tt0944947',
 	tracking: { mediaId, status: 'watching', removed: false },
 	media: { id: mediaId, type: 'show' },
 	episodes: [{ season: 1, episode: 1, watched: true }]

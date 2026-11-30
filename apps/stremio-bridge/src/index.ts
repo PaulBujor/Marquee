@@ -2,9 +2,9 @@
  * The Stremio bridge — the only place in this repo that knows Stremio exists.
  *
  * One service, two directions: Stremio calls the **addon** surface (`/<handle>/manifest.json`
- * and the `library` event route), and pairing calls **Stremio's account API** once to prove the
- * user's auth key. The reconcile that writes a user's Stremio state back into Marquee is not
- * here yet.
+ * and the `library` event route) and its events are queued to Marquee, while each handle's
+ * Durable Object reconciles the two libraries on an alarm — both directions, merged against a
+ * snapshot. Pairing calls **Stremio's account API** once to prove the user's auth key.
  *
  * Nothing here is imported by `apps/web`, and this package imports nothing from it. The only
  * contract between the two deployables is the HTTP API under `apps/web/src/routes/api/v1` — see

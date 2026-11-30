@@ -48,14 +48,26 @@ export function coalescedAlarmAt(current: number | null, now: number): number {
 /** The stored status record's shape. Bumped when a field changes meaning, not when one is added. */
 export const STATUS_VERSION = 1;
 
+/** What one pass did, by outcome. A title in `conflicted` was deliberately not decided; see `reconcile`. */
+export interface PassCounts {
+	applied: number;
+	conflicted: number;
+	skipped: number;
+}
+
+/** A pass that did nothing — a handle with no work, or one whose pass had not got that far. */
+export const ZERO_COUNTS: PassCounts = { applied: 0, conflicted: 0, skipped: 0 };
+
 /**
- * What the status page shows and the alarm schedule reads back: the last pass, the last pass that
- * applied anything, and how badly the passes have been going.
+ * What the status page shows and the alarm schedule reads back: the last pass, what it did, the last
+ * pass that applied anything, and how badly the passes have been going.
  */
 export interface RoomStatus {
 	version: number;
 	lastRunAt: string | null;
 	lastAppliedAt: string | null;
+	/** The last run's counts, or null for a handle that has never completed one. */
+	lastCounts: PassCounts | null;
 	consecutiveFailures: number;
 	lastError: string | null;
 }
@@ -74,6 +86,7 @@ export function statusFrom(stored: unknown): RoomStatus {
 		version: STATUS_VERSION,
 		lastRunAt: text(value.lastRunAt),
 		lastAppliedAt: text(value.lastAppliedAt),
+		lastCounts: countsFrom(value.lastCounts),
 		consecutiveFailures:
 			typeof value.consecutiveFailures === 'number' ? value.consecutiveFailures : 0,
 		lastError: text(value.lastError)
@@ -84,12 +97,36 @@ export function statusFrom(stored: unknown): RoomStatus {
  * The status after one pass. A failure counts toward the backoff and keeps the last error, a
  * success resets both — so a room that recovers stops advertising the outage that ended.
  */
-export function afterRun(previous: RoomStatus, ranAt: string, error: string | null): RoomStatus {
+export function afterRun(
+	previous: RoomStatus,
+	ranAt: string,
+	error: string | null,
+	counts: PassCounts
+): RoomStatus {
 	return {
 		...previous,
 		version: STATUS_VERSION,
 		lastRunAt: ranAt,
+		// A pass that applied nothing is not a pass that applied something: the time is the last
+		// write's, whichever pass made it.
+		lastAppliedAt: counts.applied > 0 ? ranAt : previous.lastAppliedAt,
+		lastCounts: counts,
 		consecutiveFailures: error === null ? 0 : previous.consecutiveFailures + 1,
 		lastError: error
 	};
+}
+
+/** A stored counts object, or null for a record written before there was one. */
+function countsFrom(stored: unknown): PassCounts | null {
+	const value = (stored ?? {}) as Partial<Record<keyof PassCounts, unknown>>;
+	const count = (field: unknown): number | null =>
+		typeof field === 'number' && Number.isFinite(field) && field >= 0 ? field : null;
+
+	const applied = count(value.applied);
+	const conflicted = count(value.conflicted);
+	const skipped = count(value.skipped);
+
+	return applied === null || conflicted === null || skipped === null
+		? null
+		: { applied, conflicted, skipped };
 }

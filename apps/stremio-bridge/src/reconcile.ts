@@ -14,10 +14,9 @@ import type { LibraryCommand } from './marquee';
 /**
  * Marquee's state for one title, in Stremio's vocabulary — a projection, never the API's wire shape.
  *
- * The adapter that produces these is deliberately absent: it needs an IMDb id per library entry,
- * which the library read does not carry yet. Until it does, nothing can fill `id`. A title with no
- * IMDb alias is unrepresentable in Stremio, so that adapter must skip and log it — inventing an id
- * would address a different title, and no id at all is not an address.
+ * `adapt.ts` produces these from the library read. A title with no IMDb alias is unrepresentable in
+ * Stremio, so that adapter skips and counts it: inventing an id would address a different title, and
+ * no id at all is not an address.
  */
 export interface MarqueeTitle {
 	/** The IMDb id both sides know the title by; anything else cannot be addressed in Stremio. */

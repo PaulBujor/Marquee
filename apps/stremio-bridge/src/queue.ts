@@ -6,7 +6,14 @@
  * the same one emits nothing the second time.
  */
 import { type AddonAction, type MediaType, isAddonAction, isImdbId } from './addon';
-import { type BridgeRecord, isHandle, readBridge, shortHandle, writeBridge } from './bridges';
+import {
+	type BridgeRecord,
+	clearAuthFailed,
+	isHandle,
+	markAuthFailed,
+	readBridge,
+	shortHandle
+} from './bridges';
 import { type EpisodeIntent, type Intent, toIntent } from './intent';
 import { nudgeRoom } from './nudge';
 
@@ -93,7 +100,7 @@ export async function deliver(env: Env, body: InboundMessage | null | undefined)
 
 		if (delivery === 'retry') return 'retry';
 		if (delivery === 'unauthenticated') {
-			await markAuthFailed(env, body.handle, bridge);
+			await markAuthFailed(env.BRIDGES, body.handle, bridge);
 			console.error(`[queue] ${handle} Marquee rejected the token; only a new bridge recovers`);
 			return 'ack';
 		}
@@ -108,7 +115,7 @@ export async function deliver(env: Env, body: InboundMessage | null | undefined)
 	}
 
 	// Back in business: a bridge that is working must not keep advertising an old rejection.
-	if (bridge.authFailedAt) await clearAuthFailed(env, body.handle, bridge);
+	if (bridge.authFailedAt) await clearAuthFailed(env.BRIDGES, body.handle, bridge);
 
 	// Only something Marquee actually wrote is a reason to reconcile: a refusal changed nothing,
 	// and a delivery that is going to be retried has not written anything yet either.
@@ -184,25 +191,6 @@ async function post(bridge: BridgeRecord, body: InboundMessage, intent: Intent):
 	}
 
 	return 'ok';
-}
-
-async function markAuthFailed(env: Env, handle: string, bridge: BridgeRecord): Promise<void> {
-	if (bridge.authFailedAt) return;
-	// Re-read: a record written from a stale snapshot would restore the credentials a concurrent
-	// re-pair has already replaced, which is the premise of the cross-account bug this check exists for.
-	const fresh = await readBridge(env.BRIDGES, handle);
-	if (fresh?.createdAt !== bridge.createdAt) return;
-
-	await writeBridge(env.BRIDGES, handle, { ...fresh, authFailedAt: new Date().toISOString() });
-}
-
-async function clearAuthFailed(env: Env, handle: string, bridge: BridgeRecord): Promise<void> {
-	const fresh = await readBridge(env.BRIDGES, handle);
-	if (fresh?.createdAt !== bridge.createdAt) return;
-
-	const cleared = { ...fresh };
-	delete cleared.authFailedAt;
-	await writeBridge(env.BRIDGES, handle, cleared);
 }
 
 export async function consume(batch: MessageBatch<InboundMessage>, env: Env): Promise<void> {

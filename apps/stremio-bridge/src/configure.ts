@@ -6,6 +6,7 @@
  * password ever reaches this Worker: the `authKey` is what Stremio itself authorises with.
  */
 import type { BridgeRecord } from './bridges';
+import { StremioError, datastoreMeta } from './stremio';
 
 /** The services a pairing is checked against. Passed in, so this module never reads `env`. */
 export interface PairingContext {
@@ -68,33 +69,23 @@ async function checkMarquee(api: string, token: string): Promise<string | null> 
 }
 
 /**
- * `datastoreMeta` is the cheapest call that proves the key: it reads collection metadata without
- * returning the library. Stremio answers HTTP 200 with an `error` envelope, never a status code.
+ * `datastoreMeta` is the cheapest account call that proves the key: it reads the collection's change
+ * index without returning the library. Every failure is a message for the user, not a throw.
  */
 async function checkStremio(api: string, authKey: string): Promise<string | null> {
-	let envelope: { result?: unknown; error?: { code?: number; message?: string } } | null;
 	try {
-		const response = await fetch(`${api}/datastoreMeta`, {
-			method: 'POST',
-			headers: { 'content-type': 'application/json' },
-			body: JSON.stringify({ authKey, collection: 'libraryItem' })
-		});
-		envelope = await response.json();
-	} catch {
-		return 'Could not reach Stremio. Try again in a moment.';
-	}
-
-	// A JSON `null` body is answered rather than thrown on, so a broken upstream is a message
-	// here instead of an unhandled TypeError and a 500.
-	if (envelope?.error) {
+		await datastoreMeta({ stremioApi: api, authKey });
+		return null;
+	} catch (error) {
+		if (!(error instanceof StremioError)) throw error;
+		// No answer at all.
+		if (error.code === 0) return 'Could not reach Stremio. Try again in a moment.';
 		// 5992 is "Sync disabled", which Stremio also returns for a key it does not know.
-		return envelope.error.code === 5992
-			? 'Stremio did not accept that auth key (sync disabled).'
-			: `Stremio answered: ${envelope.error.message ?? envelope.error.code ?? 'unknown error'}.`;
+		if (error.code === 5992) return 'Stremio did not accept that auth key (sync disabled).';
+		// A 200 whose envelope is not the shape the client reads.
+		if (error.code === -1) return 'Stremio answered in a shape we do not recognise.';
+		return `Stremio answered: ${error.message}.`;
 	}
-
-	if (envelope?.result === undefined) return 'Stremio answered in a shape we do not recognise.';
-	return null;
 }
 
 // --- pages -----------------------------------------------------------------
