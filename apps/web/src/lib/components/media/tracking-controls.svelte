@@ -3,6 +3,7 @@
 	import { ButtonGroup } from '#lib/components/ui/button-group/index.js';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import ConfirmDialog from './confirm-dialog.svelte';
+	import EpisodesPending from './episodes-pending.svelte';
 	import MediaBadge from './media-badge.svelte';
 	import RatingStars from './rating-stars.svelte';
 	import {
@@ -17,7 +18,6 @@
 	import CheckIcon from '@lucide/svelte/icons/check';
 	import HeartIcon from '@lucide/svelte/icons/heart';
 	import PlusIcon from '@lucide/svelte/icons/plus';
-	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
 	import XIcon from '@lucide/svelte/icons/x';
 
 	// Marking watched marks the whole series (confirmed, since it's hard to undo); seasons live on `tracking`.
@@ -109,8 +109,7 @@
 					class="gap-1.5"
 				>
 					{#if seriesNotReady}
-						<RefreshCwIcon class="size-4 animate-spin" />
-						Loading episodes…
+						<EpisodesPending mediaId={tracking.mediaId} />
 					{:else}
 						<CheckIcon class="size-4 {watchedState ? 'text-primary' : ''}" />
 						{watchedState ? 'Watched' : type === 'show' ? 'Mark series watched' : 'Mark watched'}

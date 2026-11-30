@@ -12,6 +12,7 @@
 	import TitleMetaRow from '#lib/components/media/title-meta-row.svelte';
 	import TrailerPlayer from '#lib/components/media/trailer-player.svelte';
 	import TrackingControls from '#lib/components/media/tracking-controls.svelte';
+	import EpisodesPending from '#lib/components/media/episodes-pending.svelte';
 	import NextEpisodeRow from '#lib/components/media/next-episode-row.svelte';
 	import ConfirmDialog from '#lib/components/media/confirm-dialog.svelte';
 	import MediaImage from '#lib/components/media/media-image.svelte';
@@ -52,7 +53,6 @@
 	import CheckIcon from '@lucide/svelte/icons/check';
 	import ChevronDownIcon from '@lucide/svelte/icons/chevron-down';
 	import ChevronLeftIcon from '@lucide/svelte/icons/chevron-left';
-	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
 	import type { CrewMember, MediaDetail, SeasonDetail } from '#lib/server/tmdb/index.js';
 	import { navigate } from '#lib/client/navigate.js';
 
@@ -716,8 +716,7 @@
 						aria-busy={seasonNotReady}
 					>
 						{#if seasonNotReady}
-							<RefreshCwIcon class="size-4 animate-spin" />
-							Loading episodes…
+							<EpisodesPending {mediaId} />
 						{:else}
 							Mark {selectedSeasonSummary.name} watched
 						{/if}

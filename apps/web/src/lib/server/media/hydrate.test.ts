@@ -5,7 +5,13 @@ import { episodes, media, mediaExternalIds, seasons } from '#lib/server/db/schem
 import { seedMediaId } from '#lib/sync/events.js';
 import type { MediaDetail, SeasonDetail } from '#lib/server/tmdb/index.js';
 import { TmdbError } from '#lib/server/tmdb/client.js';
-import { movieUnreleased, needsRefresh, parseTmdbExternalId, refreshMedia } from './hydrate';
+import {
+	movieUnreleased,
+	needsRefresh,
+	parseTmdbExternalId,
+	refreshMedia,
+	SHOW_RECHECK_MS
+} from './hydrate';
 
 type Db = ReturnType<typeof createTestDb>;
 
@@ -211,9 +217,15 @@ describe('needsRefresh', () => {
 		expect(needsRefresh({ ...base, refreshedAt: T0 } as never, T0 + 1000)).toBe(false);
 		expect(needsRefresh({ ...base, refreshedAt: T0 } as never, T0 + 13 * 3600_000)).toBe(true);
 	});
-	it('never refreshes a finished show', () => {
-		const ended = { type: 'show' as const, status: 'Ended', inProduction: false };
-		expect(needsRefresh({ ...ended, refreshedAt: T0 } as never, T0 + 5e9)).toBe(false);
+	it('re-checks a finished show only once it is older than the window', () => {
+		// The stale-season case: TMDB flipped a cached `Ended` show back to `Returning Series`.
+		const ended = { type: 'show' as const, status: 'Ended', inProduction: false, refreshedAt: T0 };
+		expect(needsRefresh(ended as never, T0 + 24 * 3600_000)).toBe(false);
+		expect(needsRefresh(ended as never, T0 + SHOW_RECHECK_MS - 1)).toBe(false);
+		expect(needsRefresh(ended as never, T0 + SHOW_RECHECK_MS)).toBe(true);
+	});
+	it('keeps refreshing an in-production show long inside the window', () => {
+		expect(needsRefresh({ ...base, refreshedAt: T0 } as never, T0 + 2 * 86_400_000)).toBe(true);
 	});
 	it('never refreshes an unavailable title, whatever bucket it would otherwise fall in', () => {
 		const gone = {
