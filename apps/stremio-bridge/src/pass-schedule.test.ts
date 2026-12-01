@@ -84,6 +84,7 @@ describe('statusFrom', () => {
 			lastRunAt: null,
 			lastAppliedAt: null,
 			lastCounts: null,
+			lastPlan: null,
 			consecutiveFailures: 0,
 			lastError: null
 		});
@@ -95,6 +96,10 @@ describe('statusFrom', () => {
 			lastRunAt: '2026-01-01T00:00:00ISO',
 			lastAppliedAt: '2026-01-02T00:00:00ISO',
 			lastCounts: { applied: 3, conflicted: 1, skipped: 2 },
+			lastPlan: {
+				puts: [{ id: 'tt0133093', removed: false, watched: 'tt0133093:1:1w' }],
+				commands: [{ type: 'movie', id: 'tt0133093', status: 'completed' }]
+			},
 			consecutiveFailures: 2,
 			lastError: 'stremio said no'
 		};
@@ -120,13 +125,15 @@ describe('statusFrom', () => {
 		[{}],
 		[null],
 		['status'],
-		[{ version: 99 }]
+		[{ version: 99 }],
+		[{ lastPlan: { puts: 'not a list' } }]
 	])('completes a record of the wrong shape (%o)', (stored) => {
 		expect(statusFrom(stored)).toEqual({
 			version: STATUS_VERSION,
 			lastRunAt: null,
 			lastAppliedAt: null,
 			lastCounts: null,
+			lastPlan: null,
 			consecutiveFailures: 0,
 			lastError: null
 		});
@@ -145,6 +152,7 @@ describe('afterRun', () => {
 			lastRunAt: 'now-ish',
 			lastAppliedAt: 'now-ish',
 			lastCounts: counts,
+			lastPlan: null,
 			consecutiveFailures: 0,
 			lastError: null
 		});
@@ -169,5 +177,23 @@ describe('afterRun', () => {
 		expect(
 			afterRun(applied, 'now-ish', 'boom', { applied: 1, conflicted: 0, skipped: 0 }).lastAppliedAt
 		).toBe('now-ish');
+	});
+
+	// A dry run's counts are what it planned, so they never move a timestamp that means "written".
+	it('records a sample, and leaves the last applied time alone for it', () => {
+		const plan = {
+			puts: [{ id: 'tt0133093', removed: false, watched: 'tt0133093:1:1w' }],
+			commands: []
+		};
+		const status = afterRun(
+			{ ...previous, lastAppliedAt: 'yesterday' },
+			'now-ish',
+			null,
+			{ applied: 1, conflicted: 0, skipped: 0 },
+			plan
+		);
+
+		expect(status.lastPlan).toEqual(plan);
+		expect(status.lastAppliedAt).toBe('yesterday');
 	});
 });

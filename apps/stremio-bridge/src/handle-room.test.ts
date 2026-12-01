@@ -90,7 +90,11 @@ function upstreams(options: { onCall?: (call: number) => Promise<void> | void } 
 
 /** A room over in-memory storage, paired or not. */
 function room(
-	options: { bridge?: BridgeRecord | null; storage?: ReturnType<typeof fakeStorage> } = {}
+	options: {
+		bridge?: BridgeRecord | null;
+		storage?: ReturnType<typeof fakeStorage>;
+		dryRun?: string;
+	} = {}
 ) {
 	const fake = options.storage ?? fakeStorage();
 	const bridge = options.bridge === undefined ? record : options.bridge;
@@ -98,7 +102,8 @@ function room(
 	const env = {
 		BRIDGES: memoryKv(bridge ? { [`handle:${HANDLE}`]: JSON.stringify(bridge) } : {}),
 		STREMIO_API_URL: API,
-		MARQUEE_API_URL: MARQUEE
+		MARQUEE_API_URL: MARQUEE,
+		DRY_RUN: options.dryRun
 	} as unknown as Env;
 
 	// SAFETY: the room reaches `id.name` and `storage`, which is what this carries.
@@ -191,6 +196,88 @@ describe('what a pass records', () => {
 
 		expect(values.get('status')).toMatchObject({ consecutiveFailures: 1 });
 		expect(armed()).toBeLessThanOrEqual(Date.now() + BACKOFF_BASE_MS + 1_000);
+	});
+});
+
+describe('a dry run', () => {
+	/** Every request the room made, so "nothing was written" is asserted rather than assumed. */
+	function recording() {
+		const calls: { url: string; method: string }[] = [];
+		const inner = upstreams();
+
+		const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+			const url = input instanceof Request ? input.url : String(input);
+			calls.push({ url, method: init?.method ?? 'GET' });
+			return inner(input, init);
+		};
+
+		return { calls, fetchImpl };
+	}
+
+	it('reads, writes neither side, and records no agreement', async () => {
+		const { calls, fetchImpl } = recording();
+		const { room: handle, values } = room({ dryRun: '1' });
+		vi.stubGlobal('fetch', fetchImpl);
+
+		await handle.alarm();
+
+		expect(calls.some(({ url }) => url.endsWith('/datastorePut'))).toBe(false);
+		expect(
+			calls.some(({ url, method }) => url.endsWith('/api/v1/library') && method === 'POST')
+		).toBe(false);
+		// The one that matters: recording agreement for writes that never went out would make the next
+		// real pass believe they had been made.
+		expect(values.has('snapshot')).toBe(false);
+	});
+
+	it('records the plan it would have applied', async () => {
+		const { room: handle, values } = room({ dryRun: '1' });
+		vi.stubGlobal('fetch', upstreams());
+
+		await handle.alarm();
+
+		expect(values.get('status')).toMatchObject({
+			lastCounts: { applied: 1, conflicted: 0, skipped: 0 },
+			lastPlan: {
+				puts: [],
+				commands: [
+					{
+						type: 'show',
+						id: SERIES,
+						removed: false,
+						episodes: [{ season: 1, episode: 1, watched: true }]
+					}
+				]
+			},
+			// Nothing landed, so the timestamp that means "written" does not move.
+			lastAppliedAt: null
+		});
+	});
+
+	it('re-arms on the daily floor, and shows the plan through the status route', async () => {
+		const { room: handle, armed } = room({ dryRun: '1' });
+		vi.stubGlobal('fetch', upstreams());
+
+		await handle.alarm();
+
+		expect(armed()).toBeGreaterThanOrEqual(Date.now() + DAILY_FLOOR_MS - 1_000);
+
+		const status = await handle.fetch(new Request('https://bridge.test/status'));
+		expect(await status.json()).toMatchObject({ lastCounts: { applied: 1 } });
+	});
+
+	// Only `'1'` arms the switch: an unset var or an explicit `'0'` is a pass that writes.
+	it.each([[undefined], ['0']])('applies when DRY_RUN is %o', async (dryRun) => {
+		const { calls, fetchImpl } = recording();
+		const { room: handle, values } = room({ dryRun });
+		vi.stubGlobal('fetch', fetchImpl);
+
+		await handle.alarm();
+
+		expect(
+			calls.some(({ url, method }) => url.endsWith('/api/v1/library') && method === 'POST')
+		).toBe(true);
+		expect(values.has('snapshot')).toBe(true);
 	});
 });
 

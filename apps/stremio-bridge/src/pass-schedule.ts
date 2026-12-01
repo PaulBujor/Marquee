@@ -5,6 +5,7 @@
  * and none of that runs outside workerd. Everything a room decides is here instead, so the
  * schedule is table-testable and the object itself only has to store and arm.
  */
+import type { LibraryCommand } from './marquee';
 
 /**
  * How far ahead a nudge asks for a pass. Long enough that a burst of Stremio events coalesces into
@@ -59,6 +60,17 @@ export interface PassCounts {
 export const ZERO_COUNTS: PassCounts = { applied: 0, conflicted: 0, skipped: 0 };
 
 /**
+ * What a dry run would have written, capped: enough of the plan for a human to recognise it, never
+ * the whole library. Present on a status only when that pass was a dry run.
+ */
+export interface PlanSample {
+	/** Titles whose Stremio record would be replaced, with the field it would carry. */
+	puts: { id: string; removed: boolean; watched: string }[];
+	/** The changes Marquee would be told about; the intent itself says what changes. */
+	commands: LibraryCommand[];
+}
+
+/**
  * What the status page shows and the alarm schedule reads back: the last pass, what it did, the last
  * pass that applied anything, and how badly the passes have been going.
  */
@@ -68,6 +80,8 @@ export interface RoomStatus {
 	lastAppliedAt: string | null;
 	/** The last run's counts, or null for a handle that has never completed one. */
 	lastCounts: PassCounts | null;
+	/** What the last pass would have written. Non-null only for a dry run, so it marks one. */
+	lastPlan: PlanSample | null;
 	consecutiveFailures: number;
 	lastError: string | null;
 }
@@ -87,6 +101,7 @@ export function statusFrom(stored: unknown): RoomStatus {
 		lastRunAt: text(value.lastRunAt),
 		lastAppliedAt: text(value.lastAppliedAt),
 		lastCounts: countsFrom(value.lastCounts),
+		lastPlan: planFrom(value.lastPlan),
 		consecutiveFailures:
 			typeof value.consecutiveFailures === 'number' ? value.consecutiveFailures : 0,
 		lastError: text(value.lastError)
@@ -96,24 +111,39 @@ export function statusFrom(stored: unknown): RoomStatus {
 /**
  * The status after one pass. A failure counts toward the backoff and keeps the last error, a
  * success resets both — so a room that recovers stops advertising the outage that ended.
+ *
+ * `plan` is the dry run's sample, which is also what marks the pass as one.
  */
 export function afterRun(
 	previous: RoomStatus,
 	ranAt: string,
 	error: string | null,
-	counts: PassCounts
+	counts: PassCounts,
+	plan: PlanSample | null = null
 ): RoomStatus {
 	return {
 		...previous,
 		version: STATUS_VERSION,
 		lastRunAt: ranAt,
 		// A pass that applied nothing is not a pass that applied something: the time is the last
-		// write's, whichever pass made it.
-		lastAppliedAt: counts.applied > 0 ? ranAt : previous.lastAppliedAt,
+		// write's, whichever pass made it. A dry run's counts are what it planned, so they say nothing
+		// about a write having landed.
+		lastAppliedAt: plan === null && counts.applied > 0 ? ranAt : previous.lastAppliedAt,
 		lastCounts: counts,
+		lastPlan: plan,
 		consecutiveFailures: error === null ? 0 : previous.consecutiveFailures + 1,
 		lastError: error
 	};
+}
+
+/**
+ * A stored dry-run sample, or null. Checked as far as "two lists" and no further: nothing decides
+ * anything from it, and the status route is the only reader.
+ */
+function planFrom(stored: unknown): PlanSample | null {
+	const value = (stored ?? {}) as Partial<Record<keyof PlanSample, unknown>>;
+
+	return Array.isArray(value.puts) && Array.isArray(value.commands) ? (value as PlanSample) : null;
 }
 
 /** A stored counts object, or null for a record written before there was one. */

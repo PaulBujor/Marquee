@@ -95,6 +95,7 @@ interface PassOptions {
 	series?: Record<string, string[]>;
 	known?: Record<string, string[]>;
 	marqueeStatus?: number;
+	dryRun?: boolean;
 }
 
 /** One pass over in-memory Stremio, Cinemeta and Marquee. */
@@ -111,7 +112,8 @@ function run(options: PassOptions = {}) {
 		orderings: store,
 		stremio: { stremioApi: API, authKey: AUTH_KEY, fetchImpl: account.fetch },
 		cinemeta: { cinemetaApi: CATALOGUE, fetchImpl: catalogue.fetch },
-		marquee: { marqueeUrl: MARQUEE, token: 'mqr_test', fetchImpl: marquee.fetchImpl }
+		marquee: { marqueeUrl: MARQUEE, token: 'mqr_test', fetchImpl: marquee.fetchImpl },
+		dryRun: options.dryRun
 	});
 
 	return { pass, account, catalogue, marquee, orderings };
@@ -134,7 +136,7 @@ describe('what a pass writes', () => {
 		expect(put.changes[0]).toMatchObject({ _id: SERIES, name: 'Breaking Bad', type: 'series' });
 		expect(bitfield.decode(put.changes[0]?.state.watched ?? '')).toEqual([KEYS[0], KEYS[2]]);
 		expect(result.counts).toEqual({ applied: 1, conflicted: 0, skipped: 0 });
-		expect(result.snapshot[SERIES]).toEqual({ removed: false, watched: [KEYS[0], KEYS[2]] });
+		expect(result.snapshot?.[SERIES]).toEqual({ removed: false, watched: [KEYS[0], KEYS[2]] });
 	});
 
 	it('tells Marquee about a title only Stremio has, without inventing an id', async () => {
@@ -312,6 +314,71 @@ describe('the per-pass caps', () => {
 
 		expect(second.catalogue.requests).toHaveLength(2);
 		expect(secondResult.counts.conflicted).toBe(0);
+	});
+});
+
+/** One put and one command in the same plan: a series Marquee is behind on, a movie only Stremio has. */
+const bothWrites: PassOptions = {
+	items: [seriesItem(SERIES, [KEYS[0]]), libraryItem({ _id: MOVIE, state: { watched: [MOVIE] } })],
+	entries: [entry({ episodes: [{ season: 1, episode: 3, watched: true }] })],
+	snapshot: { [SERIES]: { removed: false, watched: [KEYS[0]] } }
+};
+
+describe('a dry run', () => {
+	it('plans the writes and issues neither of them', async () => {
+		const { pass, account, marquee } = run({ ...bothWrites, dryRun: true });
+
+		const result = await pass;
+
+		expect(account.requests.some(({ url }) => url.endsWith('/datastorePut'))).toBe(false);
+		expect(marquee.requests.some(({ method }) => method === 'POST')).toBe(false);
+		expect(result.plan?.puts.map(({ id }) => id)).toEqual([SERIES]);
+		expect(result.plan?.commands).toEqual([
+			{ type: 'movie', id: MOVIE, removed: false, status: 'completed' }
+		]);
+	});
+
+	// The counts are what the same input applies, so the two runs are comparable by eye.
+	it('counts what it would have applied', async () => {
+		const applied = await run(bothWrites).pass;
+		const planned = await run({ ...bothWrites, dryRun: true }).pass;
+
+		expect(planned.counts).toEqual(applied.counts);
+		expect(planned.counts.applied).toBe(2);
+	});
+
+	// A snapshot of writes that never went out would make the next real pass believe they had.
+	it('records no agreement, and no ordering it looked up', async () => {
+		const { pass, orderings } = run({ ...bothWrites, dryRun: true });
+
+		const result = await pass;
+
+		expect(result.snapshot).toBeNull();
+		expect(result.plan).not.toBeNull();
+		expect(orderings.size).toBe(0);
+	});
+
+	it('samples the plan rather than carrying the whole library', async () => {
+		const items = Array.from({ length: 7 }, (_, index) =>
+			libraryItem({ _id: `tt${20_000_000 + index}`, state: { watched: [] } })
+		);
+		const { pass } = run({ items, dryRun: true });
+
+		const result = await pass;
+
+		expect(result.counts.applied).toBe(7);
+		expect(result.plan?.commands).toHaveLength(5);
+	});
+
+	// Unset and `'0'` are both "apply": only `'1'` arms the switch, and that comparison is the room's.
+	it.each([[undefined], [false]])('applies when the flag is %o', async (dryRun) => {
+		const { pass, account } = run({ ...bothWrites, dryRun });
+
+		const result = await pass;
+
+		expect(result.plan).toBeNull();
+		expect(result.snapshot).not.toBeNull();
+		expect(account.requests.some(({ url }) => url.endsWith('/datastorePut'))).toBe(true);
 	});
 });
 
