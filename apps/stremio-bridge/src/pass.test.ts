@@ -228,6 +228,23 @@ describe('the catalogue ordering', () => {
 		expect(result.counts.conflicted).toBe(1);
 		expect(orderings.has(SERIES)).toBe(false);
 	});
+
+	// One fetched in the pass that is conflicting already is current: asking Cinemeta again answers
+	// the same and only spends the pass's subrequests.
+	it('keeps an ordering it has just looked up, even while that title conflicts', async () => {
+		const fourth = `${SERIES}:1:4`;
+		const { pass, orderings } = run({
+			// Stremio's field names a universe of four; Cinemeta's current list has three.
+			items: [seriesItem(SERIES, [fourth], [fourth, ...KEYS])],
+			series: { [SERIES]: KEYS },
+			entries: [entry()]
+		});
+
+		const result = await pass;
+
+		expect(result.counts.conflicted).toBe(1);
+		expect(orderings.get(SERIES)).toEqual(KEYS);
+	});
 });
 
 describe('the per-pass caps', () => {
@@ -251,6 +268,27 @@ describe('the per-pass caps', () => {
 		const items = [seriesItem(SERIES), seriesItem(OTHER_SERIES)];
 
 		expect(orderingsToFetch(items, new Map([[SERIES, KEYS]]))).toEqual([OTHER_SERIES]);
+	});
+
+	// Cinemeta does not carry every show, and a library with enough of those would spend the whole
+	// ceiling on the same ids every pass and never look up a series added later.
+	it('looks a series up once even when the catalogue has no ordering for it', async () => {
+		const first = run({ items: [seriesItem(SERIES, [KEYS[0]])], series: {}, entries: [entry()] });
+		const firstResult = await first.pass;
+
+		expect(first.catalogue.requests).toHaveLength(1);
+		expect(firstResult.counts.conflicted).toBe(1);
+
+		const second = run({
+			items: [seriesItem(SERIES, [KEYS[0]])],
+			series: {},
+			entries: [entry()],
+			known: Object.fromEntries(first.orderings)
+		});
+		const secondResult = await second.pass;
+
+		expect(second.catalogue.requests).toEqual([]);
+		expect(secondResult.counts.conflicted).toBe(1);
 	});
 
 	// Beyond the cap a title conflicts and is written to neither side. The orderings fetched are

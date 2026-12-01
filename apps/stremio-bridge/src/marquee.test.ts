@@ -94,7 +94,8 @@ describe('listLibrary', () => {
 
 		expect(error).toBeInstanceOf(MarqueeError);
 		expect((error as MarqueeError).message).toMatch(/longer than/);
-		expect(calls).toHaveLength(100);
+		// The page ceiling is a term in the pass's subrequest budget, not a free limit.
+		expect(calls).toHaveLength(20);
 	});
 
 	// A 200 whose body is not a page must not read as a library — nor as a string's characters.

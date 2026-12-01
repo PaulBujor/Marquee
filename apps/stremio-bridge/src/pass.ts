@@ -13,11 +13,25 @@ import { planReconcile, type Snapshot, type StremioItem } from './reconcile';
 import { type StremioClient, datastoreGet, datastoreMeta, datastorePut } from './stremio';
 
 /**
- * Catalogue lookups per pass. One pass shares its invocation's ~50-subrequest budget with two
- * library reads, every Marquee page and the write batches — and orderings are cached per handle, so
- * this ceiling only costs a large library a pass or two, once.
+ * A pass shares one invocation's subrequest ceiling — 50 on the Free plan — between two account
+ * calls, every Marquee page, the catalogue lookups and the write batches. It is one budget, so the
+ * caps below are the terms of a single sum (2 + 20 pages + 10 lookups + 15 put chunks + 2 command
+ * batches = 49), not five independent limits: going over it does not fail cleanly, it throws
+ * part-way through the writes with some of them already applied.
  */
-export const CATALOGUE_LOOKUPS_MAX = 20;
+
+/**
+ * Catalogue lookups per pass. Orderings are cached per handle, so this ceiling costs a large library
+ * a pass or two; it is far below the cap that would spend the budget on Cinemeta alone.
+ */
+export const CATALOGUE_LOOKUPS_MAX = 10;
+
+/**
+ * Writes per pass (`datastorePut` items plus Marquee commands). A 50-item put chunk and a 500-item
+ * command batch cost one subrequest each, so this is the term that must not be unbounded: a large
+ * library's first pass writes every title at once. What it leaves over is planned again next pass.
+ */
+export const WRITES_MAX = 750;
 
 /** Where a pass keeps the series orderings it has already looked up. */
 export interface OrderingStore {
@@ -41,6 +55,8 @@ export interface PassResult {
 	/** The agreement to record. Persist it only once this pass has returned. */
 	snapshot: Snapshot;
 	counts: PassCounts;
+	/** The plan hit `WRITES_MAX`: more is owed, so the next pass should follow on soon. */
+	truncated: boolean;
 }
 
 export async function reconcilePass(input: PassInput): Promise<PassResult> {
@@ -58,29 +74,33 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 	const fetched = new Map<string, string[]>();
 	for (const id of orderingsToFetch(items, known)) {
 		const keys = await videoKeys(input.cinemeta, id);
-		// A series with no ordering is not cached: the merge reports it as a conflict instead, and
-		// the next pass asks again rather than remembering a failure.
-		if (keys) fetched.set(id, keys);
+		// A lookup that found nothing is remembered as an empty ordering rather than retried every
+		// pass: Cinemeta does not carry every show, and a library with enough of them would spend the
+		// whole per-pass ceiling on the same ids and never look up a new one. The merge reports those
+		// as conflicts, so nothing is decided from the gap.
+		fetched.set(id, keys ?? []);
 	}
 
 	const plan = planReconcile({
 		entries: adapted.titles,
 		items,
 		snapshot: input.snapshot,
-		videoKeys: Object.fromEntries([...known, ...fetched])
+		videoKeys: Object.fromEntries([...known, ...fetched]),
+		maxWrites: WRITES_MAX
 	});
 
 	await datastorePut(input.stremio, plan.puts);
 	const commands = await applyCommands(input.marquee, plan.commands);
 
-	// An ordering that no longer fits the field Stremio holds is the catalogue having grown: drop it
-	// so the next pass looks it up again, instead of conflicting on it for ever.
-	const stale = plan.conflicts
-		.filter(({ reason }) => reason === 'unreadable-watched' || reason === 'no-video-keys')
-		.map(({ id }) => id);
-
+	// An ordering we already had that no longer fits the field Stremio holds is the catalogue having
+	// grown, so it is looked up again once. One fetched this pass is not dropped: it is current, so
+	// asking a second time gets the same answer and only spends the budget.
+	// shortcut: a field that still does not fit a *fresh* ordering — Cinemeta no longer lists a video
+	// Stremio counts — is looked up once every other pass, because nothing records that the look-up
+	// already failed. It heals when Stremio rewrites the field itself; a terminal marker would need a
+	// second storage key per series, and a stale one to know when to retry anyway.
 	await input.orderings.write(fetched);
-	await input.orderings.drop(stale);
+	await input.orderings.drop(plan.staleOrderings.filter((id) => known.has(id)));
 
 	// A refusal is per title, so the rest of the batch still applied; the ids are what makes a
 	// partial application visible instead of looking like a clean pass.
@@ -94,6 +114,7 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 
 	return {
 		snapshot: plan.snapshot,
+		truncated: plan.truncated,
 		counts: {
 			applied: plan.puts.length + commands.applied,
 			conflicted: plan.conflicts.length + commands.failed.length,

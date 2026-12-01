@@ -62,6 +62,11 @@ export interface ReconcileInput {
 	snapshot: Snapshot;
 	/** Catalogue ordering per series id (`tt…` → `['tt…:1:1', …]`): the bitfield is positional. */
 	videoKeys: Record<string, string[]>;
+	/**
+	 * The most writes one plan may carry, because a pass shares its invocation's subrequest ceiling.
+	 * Whatever is left over is planned again next pass — omitted, nothing is capped.
+	 */
+	maxWrites?: number;
 }
 
 export type ConflictReason =
@@ -93,6 +98,14 @@ export interface ReconcilePlan {
 	 */
 	snapshot: Snapshot;
 	conflicts: Conflict[];
+	/**
+	 * Orderings shorter than the field Stremio holds — the one unreadable case a fresh look-up can
+	 * heal. Everything else that fails to read is the field's own problem, and refetching the
+	 * catalogue only spends the pass's subrequests again for the same answer.
+	 */
+	staleOrderings: string[];
+	/** The plan hit `maxWrites`: the titles it left alone are planned again next pass. */
+	truncated: boolean;
 }
 
 /** Stremio's `series` is Marquee's `show`; `channel` and `tv` are out of scope for the merge. */
@@ -113,7 +126,21 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 		puts: [],
 		commands: [],
 		snapshot: { ...input.snapshot },
-		conflicts: []
+		conflicts: [],
+		staleOrderings: [],
+		truncated: false
+	};
+
+	let writes = 0;
+	/** False once the plan is full: the title is then left exactly as it was, for a later pass. */
+	const budgeted = (): boolean => {
+		if (input.maxWrites !== undefined && writes >= input.maxWrites) {
+			plan.truncated = true;
+			return false;
+		}
+
+		writes += 1;
+		return true;
 	};
 
 	for (const id of new Set([...items.keys(), ...titles.keys(), ...Object.keys(input.snapshot)])) {
@@ -160,11 +187,13 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 			continue;
 		}
 
-		const watched = readWatched(item.state?.watched, keys);
-		if (!watched) {
+		const read = readWatched(item.state?.watched, keys);
+		if (!('watched' in read)) {
 			conflict('unreadable-watched');
+			if (read.unreadable === 'stale-ordering') plan.staleOrderings.push(id);
 			continue;
 		}
+		const watched = read.watched;
 
 		// Stremio's four shapes in Marquee's two: `temp` is "played but never added", which Marquee
 		// can only hold as tracked — there is no watched-but-unlisted there.
@@ -200,13 +229,20 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 			const merged = keys.filter((key) => union.has(key));
 			const target: SnapshotItem = { removed: marquee.removed, watched: merged };
 
-			plan.snapshot[id] = target;
 			// What matters is what the stored field means, not the string it is stored as: Stremio writes
 			// one per episode count, so a shorter universe holding the same set re-encodes to a longer
 			// string, and that is not a change. A `temp` item is always written, to promote it.
 			// A difference no field can express — an un-watched bit — is a loss by design, not a write.
-			if (!item.temp && agrees(stremio, target)) continue;
+			if (!item.temp && agrees(stremio, target)) {
+				plan.snapshot[id] = target;
+				continue;
+			}
 
+			// Left unagreed rather than recorded as applied: this pass did not write it, so the next one
+			// plans it again from the same agreement.
+			if (!budgeted()) continue;
+
+			plan.snapshot[id] = target;
 			plan.puts.push({
 				...item,
 				removed: target.removed,
@@ -219,7 +255,11 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 		// Nothing agreed yet, or Marquee has no row: Stremio is the only state there is, so Marquee is
 		// told to match it. A removal is never pushed that way — it would take the episode progress
 		// with it, and every real removal already arrived through the inbound queue.
-		if (!stremio.removed) plan.commands.push(listing(item, type, watched));
+		if (!stremio.removed) {
+			if (!budgeted()) continue;
+			plan.commands.push(listing(item, type, watched));
+		}
+
 		plan.snapshot[id] = stremio;
 	}
 
@@ -247,33 +287,57 @@ function listing(item: StremioItem, type: MediaType, watched: string[]): Library
 }
 
 /**
- * The watched set a serialized bitfield names, or null when it cannot be read against `keys`.
- *
- * The format is `{lastVideoId}:{length}:{buffer}` — a universe, its size and the bits over it. `keys`
- * has to hold the video it ends at, or the library resizes to a blank field instead of raising,
- * which would read as "nothing watched". And it has to be at least as long as the stored field:
- * a shorter catalogue would drop bits while still reporting a set.
+ * What one stored field says, or why it cannot be read against `keys`. The reason is the caller's:
+ * a shorter ordering is healed by looking the catalogue up again, a field that fits no ordering of
+ * its own universe is not.
  */
-function readWatched(serialized: string | undefined, keys: string[]): string[] | null {
+type WatchedRead = { watched: string[] } | { unreadable: 'stale-ordering' | 'unreadable-field' };
+
+/**
+ * The watched set a serialized bitfield names, or why it cannot be read against `keys`.
+ *
+ * The format is `{lastVideoId}:{length}:{buffer}` — a universe, its size and the bits over it. The
+ * library only trusts a field written over a universe it can line up with ours: it computes
+ * `offset = (length - 1) - keys.indexOf(lastVideoId)` and, when that is negative — videos prepended
+ * to the front, which its own source calls "not allowed" — **answers a blank buffer instead of
+ * raising**. Read as-is that is a well-formed "nothing watched", and the pass after it writes the
+ * blank set back over the user's history. So both ends have to agree before anything is read: the
+ * last video has to be known and sit no further along our ordering than its own length allows, and
+ * the field must not name a longer universe than we have — reading that one would drop bits we
+ * cannot see.
+ */
+function readWatched(serialized: string | undefined, keys: string[]): WatchedRead {
+	const unreadable = { unreadable: 'unreadable-field' } as const;
+
 	// An item never played carries no bitfield at all: nothing is watched, rather than unknown.
-	if (serialized === '') return [];
+	if (serialized === '') return { watched: [] };
 	// Absent, or not a string: a body that is not the shape this module reads, never a crash.
-	if (typeof serialized !== 'string') return null;
+	if (typeof serialized !== 'string') return unreadable;
 
 	const parts = serialized.split(':');
-	if (parts.length < 3) return null;
-	if (!keys.includes(parts.slice(0, -2).join(':'))) return null;
+	if (parts.length < 3) return unreadable;
 
-	// Shorter is the catalogue growing at the back, which the field is designed to absorb; longer is
-	// a universe we do not have, where reading would mean dropping bits we cannot see.
 	const length = Number(parts[parts.length - 2]);
-	if (!Number.isInteger(length) || length > keys.length) return null;
+	if (!Number.isInteger(length)) return unreadable;
+
+	// A field over a longer catalogue than we have is the one thing a fresh look-up fixes: ours was
+	// read before the show gained episodes.
+	if (length > keys.length) return { unreadable: 'stale-ordering' };
+
+	// The video the field ends at names where its universe stopped; if ours does not hold it, our
+	// ordering is the one that moved on, so it is refetched rather than guessed at.
+	const lastIndex = keys.indexOf(parts.slice(0, -2).join(':'));
+	if (lastIndex < 0) return { unreadable: 'stale-ordering' };
+
+	// The library's own offset arithmetic. Negative is the case it answers blank: the video sits
+	// further along our ordering than its length allows, so the bits would land on the wrong videos.
+	if (lastIndex > length - 1) return unreadable;
 
 	try {
 		const field = watchedBitfield.constructAndResize(serialized, keys);
-		return keys.filter((key) => field.getVideo(key));
+		return { watched: keys.filter((key) => field.getVideo(key)) };
 	} catch {
-		return null;
+		return unreadable;
 	}
 }
 

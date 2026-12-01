@@ -19,7 +19,7 @@ export interface PairingInput {
 	stremioAuthKey: string;
 }
 
-export type PairingInputKey = keyof PairingInput;
+type PairingInputKey = keyof PairingInput;
 
 export type PairingResult =
 	| { ok: true; record: BridgeRecord }
