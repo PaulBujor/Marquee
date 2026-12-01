@@ -135,7 +135,9 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 	};
 
 	const marqueeToken = field('marqueeToken');
-	const stremioAuthKey = field('stremioAuthKey');
+	// A paired bridge already holds a Stremio key: leaving the box empty keeps it, so re-keying a
+	// bridge never sends the user off to dig that key out again.
+	const stremioAuthKey = field('stremioAuthKey') || existing?.stremioAuthKey || '';
 	const action = field('action');
 
 	if (!marqueeToken)
@@ -152,7 +154,7 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 			status: 409,
 			error: {
 				field: 'marqueeToken',
-				message: 'This bridge is already paired. Create a new one to pair it again.'
+				message: 'That is not the token this bridge was paired with.'
 			}
 		});
 

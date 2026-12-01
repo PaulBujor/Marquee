@@ -212,6 +212,8 @@ describe('pairing', () => {
 		const html = await res.text();
 		expect(html).toContain('name="marqueeToken"');
 		expect(html).toContain('name="stremioAuthKey"');
+		// The Stremio key is only findable in DevTools, so the primary path never leads with that.
+		expect(html).toContain('<details>');
 	});
 
 	it('stores both credentials and shows the install URL', async () => {
@@ -363,7 +365,7 @@ describe('pairing', () => {
 		);
 
 		expect(res.status).toBe(409);
-		expect(await res.text()).toContain('already paired');
+		expect(await res.text()).toContain('not the token this bridge was paired with');
 		expect(await readBridge(bindings.BRIDGES, handle)).toEqual(record());
 	});
 
@@ -387,19 +389,51 @@ describe('pairing', () => {
 		});
 	});
 
+	// A paired bridge already holds a key, so the box is optional: recovering a bridge must not send
+	// the user hunting for a Stremio credential they never wrote down.
+	it('keeps the stored Stremio key when the box is left blank', async () => {
+		const { fetch } = stubServices();
+		const { handle, bindings } = await paired();
+
+		const res = await call(`/configure/${handle}`, form({ marqueeToken: TOKEN }), bindings);
+
+		expect(res.status).toBe(200);
+		expect(await readBridge(bindings.BRIDGES, handle)).toEqual(record());
+		// The key it keeps is still one Stremio has to accept before anything is written.
+		expect(fetch.mock.calls[1][0]).toBe(`${STREMIO}/datastoreMeta`);
+	});
+
 	// The rejected-token state is useless if the page does not show it, which is the only place a
 	// user could learn that nothing from Stremio is being saved.
-	it('reports a token Marquee has rejected', async () => {
+	it('reports a token Marquee has rejected, in words rather than an ISO string', async () => {
 		const { handle, bindings } = await paired();
 		await writeBridge(bindings.BRIDGES, handle, {
 			...record(),
-			authFailedAt: '2026-01-02T00:00:00.000Z'
+			authFailedAt: '2026-12-01T20:14:01.074Z'
 		});
 
 		const html = await (await call(`/configure/${handle}`, undefined, bindings)).text();
 
-		expect(html).toContain('2026-01-02T00:00:00.000Z');
-		expect(html).toContain('Nothing from Stremio is being saved');
+		expect(html).toContain('1 Dec 2026, 20:14 UTC');
+		expect(html).not.toContain('T20:14:01.074Z');
+		expect(html).toContain('nothing from Stremio is being saved');
+		// The banner says the state, so the paragraph under it must not say it again.
+		expect(html).not.toContain('Paste this bridge');
+	});
+
+	// The dead token cannot be swapped for a different one, so the recovery the page offers is a
+	// fresh bridge — as a link, not a sentence buried in the banner.
+	it('offers a new bridge when the stored token is dead', async () => {
+		const { handle, bindings } = await paired();
+		await writeBridge(bindings.BRIDGES, handle, {
+			...record(),
+			authFailedAt: '2026-12-01T20:14:01.074Z'
+		});
+
+		const html = await (await call(`/configure/${handle}`, undefined, bindings)).text();
+
+		expect(html).toContain('<a class="button" href="/configure">Start a new bridge</a>');
+		expect(html).toContain('addon URL');
 	});
 
 	// A paired bridge is re-validated against the Marquee it was paired with, not against whatever
@@ -454,13 +488,17 @@ describe('pairing', () => {
 		expect((await call(`/${handle}/manifest.json`, undefined, bindings)).status).toBe(404);
 	});
 
-	it('shows a paired handle its paired state rather than a fresh form', async () => {
+	// One token field, one form: the second copy of the input is what made the paired page read as
+	// a rendering bug, and both actions are submissions of the same one.
+	it('shows a paired handle one token field and one form for both actions', async () => {
 		const { handle, bindings } = await paired();
 
 		const html = await (await call(`/configure/${handle}`, undefined, bindings)).text();
 
-		expect(html).toContain('already paired');
-		expect(html).toContain('value="unpair"');
+		expect(html.match(/name="marqueeToken"/g)).toHaveLength(1);
+		expect(html.match(/<form /g)).toHaveLength(1);
+		expect(html).toContain('>Save</button>');
+		expect(html).toContain('name="action" value="unpair"');
 	});
 });
 

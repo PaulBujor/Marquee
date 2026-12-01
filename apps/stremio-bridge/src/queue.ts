@@ -101,7 +101,7 @@ export async function deliver(env: Env, body: InboundMessage | null | undefined)
 		if (delivery === 'retry') return 'retry';
 		if (delivery === 'unauthenticated') {
 			await markAuthFailed(env.BRIDGES, body.handle, bridge);
-			console.error(`[queue] ${handle} Marquee rejected the token; only a new bridge recovers`);
+			console.error(`[queue] ${handle} Marquee rejected the token; re-pair the bridge`);
 			return 'ack';
 		}
 		// The chunks are independent: one refusal is no reason to abandon the rest, and the count
