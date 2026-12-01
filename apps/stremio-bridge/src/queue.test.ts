@@ -251,14 +251,22 @@ describe('deliver', () => {
 		await deliver(bindings, inboundBody({ handle }));
 		expect((await readBridge(bindings.BRIDGES, handle))?.authFailedAt).toBe(first);
 
-		// 403 is the same answer as 401.
-		marqueeAnswers(403, { title: 'Forbidden' });
-		expect(await deliver(bindings, inboundBody({ handle }))).toBe('ack');
-
 		marqueeAnswers();
 		await deliver(bindings, inboundBody({ handle }));
 
 		expect((await readBridge(bindings.BRIDGES, handle))?.authFailedAt).toBeUndefined();
+	});
+
+	// Our app answers 401 for a dead token and never 403: a 403 comes from in front of it, so the
+	// credential is not the question and the delivery is retried like any other outage.
+	it('retries a 403 without calling the token dead', async () => {
+		marqueeAnswers(403, { title: 'Forbidden' });
+		const { handle, bindings, rooms } = await paired();
+
+		expect(await deliver(bindings, inboundBody({ handle }))).toBe('retry');
+		expect((await readBridge(bindings.BRIDGES, handle))?.authFailedAt).toBeUndefined();
+		expect((await readBridge(bindings.BRIDGES, handle))?.marqueeToken).toBe(TOKEN);
+		expect(rooms.nudged).toEqual([]);
 	});
 
 	// A redirect means the configured url is wrong; retrying it would never make it right.

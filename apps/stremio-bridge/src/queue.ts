@@ -15,7 +15,7 @@ import {
 	shortHandle
 } from './bridges';
 import { type EpisodeIntent, type Intent, toIntent } from './intent';
-import { MARQUEE_INTERNAL, trace } from './marquee';
+import { MARQUEE_INTERNAL, isDeadToken, trace } from './marquee';
 import { nudgeRoom } from './nudge';
 
 /** One parsed Stremio action, on its way to Marquee. */
@@ -176,11 +176,20 @@ async function post(
 
 	// A revoked token does not heal by itself: the user has to pair again. The trace says who
 	// answered, which is the only way to tell a blocked request from a dead token after the fact.
-	if (response.status === 401 || response.status === 403) {
+	if (isDeadToken(response.status)) {
 		console.error(
 			`[queue] ${shortHandle(body.handle)} ${body.id} Marquee answered ${response.status}${trace(response)}`
 		);
 		return 'unauthenticated';
+	}
+	// Ours never answers 403 — the app's own auth is 401 — so it came from in front of the Worker and
+	// is a wait, not a verdict on the token. Logged with its trace, because silence is what let one
+	// edge block read as a dead bridge.
+	if (response.status === 403) {
+		console.warn(
+			`[queue] ${shortHandle(body.handle)} ${body.id} Marquee was refused with 403${trace(response)}, retrying`
+		);
+		return 'retry';
 	}
 	if (response.status === 429 || response.status >= 500) return 'retry';
 

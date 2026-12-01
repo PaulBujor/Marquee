@@ -86,7 +86,8 @@ describe('statusFrom', () => {
 			lastCounts: null,
 			lastPlan: null,
 			consecutiveFailures: 0,
-			lastError: null
+			lastError: null,
+			blocked: null
 		});
 	});
 
@@ -102,11 +103,23 @@ describe('statusFrom', () => {
 				conflicts: [{ id: 'tt0903747', reason: 'no-video-keys' }]
 			},
 			consecutiveFailures: 2,
-			lastError: 'stremio said no'
+			lastError: 'stremio said no',
+			blocked: 'auth-failed'
 		};
 
 		expect(statusFrom(stored)).toEqual(stored);
 	});
+
+	// The field the status route reads to tell a parked handle from an idle one: absent on every record
+	// written before it existed, and unknown in a record storage could have been hand-edited to hold.
+	it.each([[undefined], ['auth-failed'], ['something-else'], [7]])(
+		'reports %o as the block',
+		(blocked) => {
+			expect(statusFrom({ lastRunAt: 'old', blocked }).blocked).toBe(
+				blocked === 'auth-failed' ? 'auth-failed' : null
+			);
+		}
+	);
 
 	// A sample stored before conflicts were recorded keeps the two lists it does have: the counts
 	// beside it still say how many there were, so dropping the sample would lose more than it gained.
@@ -149,7 +162,8 @@ describe('statusFrom', () => {
 			lastCounts: null,
 			lastPlan: null,
 			consecutiveFailures: 0,
-			lastError: null
+			lastError: null,
+			blocked: null
 		});
 	});
 });
@@ -168,8 +182,28 @@ describe('afterRun', () => {
 			lastCounts: counts,
 			lastPlan: null,
 			consecutiveFailures: 0,
-			lastError: null
+			lastError: null,
+			blocked: null
 		});
+	});
+
+	// The skip that hid a parked handle: zero counts and no error looked exactly like a clean pass.
+	it('records why a pass refused to run', () => {
+		const skipped = afterRun(previous, 'now-ish', null, ZERO_COUNTS, null, 'auth-failed');
+		const clean = afterRun(previous, 'now-ish', null, ZERO_COUNTS);
+
+		expect(skipped.blocked).toBe('auth-failed');
+		expect(skipped.consecutiveFailures).toBe(0);
+		expect(clean).toMatchObject({ blocked: null, lastCounts: ZERO_COUNTS });
+	});
+
+	// Re-pairing clears the record's stamp, so the first pass after it must stop advertising the
+	// refusal — otherwise the status keeps saying blocked after the bridge has proved otherwise.
+	it('clears the block once a pass runs', () => {
+		const parked = afterRun(previous, 'now-ish', null, ZERO_COUNTS, null, 'auth-failed');
+		const ran = afterRun(parked, 'later', null, ZERO_COUNTS);
+
+		expect(ran.blocked).toBeNull();
 	});
 
 	it('records a failure and counts it toward the next backoff', () => {

@@ -1,11 +1,23 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BridgeRecord } from './bridges';
+import { readBridge } from './bridges';
 import { HandleRoom, readSnapshot, writeSnapshot } from './handle-room';
-import { BACKOFF_BASE_MS, DAILY_FLOOR_MS, NUDGE_MS } from './pass-schedule';
+import {
+	BACKOFF_BASE_MS,
+	DAILY_FLOOR_MS,
+	NUDGE_MS,
+	ZERO_COUNTS,
+	type RoomStatus
+} from './pass-schedule';
 import type { Snapshot } from './reconcile';
 import { cinemetaApi } from './testing/cinemeta';
 import { memoryKv } from './testing/kv';
-import { libraryItem, stremioAccountApi, watchedBitfield } from './testing/stremio';
+import {
+	type LibraryItem,
+	libraryItem,
+	stremioAccountApi,
+	watchedBitfield
+} from './testing/stremio';
 
 const HANDLE = 'sbr_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGH';
 const SERIES = 'tt0944947';
@@ -56,10 +68,12 @@ const record: BridgeRecord = {
  * The three upstreams the pass calls, routed by URL: Marquee through its binding, Stremio and
  * Cinemeta through `fetch`. Both come from here, so a call cannot slip out whichever way it goes.
  */
-function upstreams(options: { onCall?: (call: number) => Promise<void> | void } = {}) {
+function upstreams(
+	options: { items?: LibraryItem[]; onCall?: (call: number) => Promise<void> | void } = {}
+) {
 	const account = stremioAccountApi({
 		authKey: record.stremioAuthKey,
-		items: [
+		items: options.items ?? [
 			{
 				...libraryItem({ _id: SERIES, name: 'Breaking Bad', type: 'series' }),
 				state: {
@@ -109,9 +123,10 @@ function room(
 ) {
 	const fake = options.storage ?? fakeStorage();
 	const bridge = options.bridge === undefined ? record : options.bridge;
+	const kv = memoryKv(bridge ? { [`handle:${HANDLE}`]: JSON.stringify(bridge) } : {});
 
 	const env = {
-		BRIDGES: memoryKv(bridge ? { [`handle:${HANDLE}`]: JSON.stringify(bridge) } : {}),
+		BRIDGES: kv,
 		STREMIO_API_URL: API,
 		MARQUEE: options.marquee ?? unbound,
 		MARQUEE_API_URL: MARQUEE,
@@ -121,7 +136,13 @@ function room(
 	// SAFETY: the room reaches `id.name` and `storage`, which is what this carries.
 	const ctx = { id: { name: HANDLE }, storage: fake.storage } as unknown as DurableObjectState;
 
-	return { room: new HandleRoom(ctx, env), ...fake };
+	return { room: new HandleRoom(ctx, env), kv, ...fake };
+}
+
+/** The status the route serves — what an operator, and the acceptance check, actually reads. */
+async function statusOf(handle: HandleRoom): Promise<RoomStatus> {
+	const response = await handle.fetch(new Request('https://bridge.test/status'));
+	return (await response.json()) as RoomStatus;
 }
 
 afterEach(() => {
@@ -187,8 +208,8 @@ describe('what a pass records', () => {
 	});
 
 	// A rejected token never heals by being retried, so the room keeps re-arming but does no work —
-	// and that is not something to report as a healthy pass.
-	it('does not reconcile a handle whose token Marquee already rejected', async () => {
+	// and the status has to say so, because zero counts and no error read as a healthy idle handle.
+	it('records a block for a handle whose token Marquee already rejected', async () => {
 		const upstream = upstreams();
 		const fetch = vi.fn(upstream.fetch);
 		const marquee = vi.fn(upstream.marquee.fetch);
@@ -203,6 +224,108 @@ describe('what a pass records', () => {
 		// Neither side is read: a rejected token is not a pass that failed again.
 		expect(fetch).not.toHaveBeenCalled();
 		expect(marquee).not.toHaveBeenCalled();
+		expect(await statusOf(handle)).toMatchObject({
+			blocked: 'auth-failed',
+			lastCounts: ZERO_COUNTS,
+			consecutiveFailures: 0,
+			lastError: null
+		});
+	});
+
+	// The regression that hid this: a parked handle and a pass that found nothing to do are both
+	// zero-count, error-free records. Only `blocked` separates them.
+	it('tells a blocked handle apart from a clean pass with zero counts', async () => {
+		const quiet = upstreams({ items: [] });
+		const clean = room({ marquee: quiet.marquee });
+		vi.stubGlobal('fetch', quiet.fetch);
+		await clean.room.alarm();
+
+		const parked = room({ bridge: { ...record, authFailedAt: '2024-02-01T00:00:00.000Z' } });
+		await parked.room.alarm();
+
+		// Both are zero-count and error-free records; `blocked` is the only field that separates them.
+		expect(await statusOf(clean.room)).toMatchObject({ blocked: null, lastCounts: ZERO_COUNTS });
+		expect(await statusOf(parked.room)).toMatchObject({
+			blocked: 'auth-failed',
+			lastCounts: ZERO_COUNTS
+		});
+	});
+
+	// Only 401 is a verdict on the token — our app never answers 403 for auth, so a 403 came from in
+	// front of it and is an outage the alarm retries on its backoff.
+	it('retries a pass Marquee answered 403 for, without calling the token dead', async () => {
+		const upstream = upstreams();
+		const marquee = vi.fn(
+			async () =>
+				new Response('blocked', {
+					status: 403,
+					headers: { 'cf-ray': '9ae3b0f2dae1e3a1-CDG', server: 'cloudflare' }
+				})
+		);
+		const {
+			room: handle,
+			kv,
+			armed
+		} = room({
+			marquee: { fetch: marquee } as unknown as Fetcher
+		});
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await handle.alarm();
+
+		expect((await readBridge(kv, HANDLE))?.authFailedAt).toBeUndefined();
+		// A failure, not a refusal: counted toward the backoff, and the edge's own words kept.
+		const status = await statusOf(handle);
+		expect(status).toMatchObject({ blocked: null, consecutiveFailures: 1 });
+		expect(status.lastError).toContain('403');
+		expect(armed()).toBeLessThanOrEqual(Date.now() + BACKOFF_BASE_MS + 1_000);
+
+		// Retried: the next alarm attempts the pass again rather than skipping it.
+		await handle.alarm();
+		expect(marquee).toHaveBeenCalledTimes(2);
+		expect(await statusOf(handle)).toMatchObject({ consecutiveFailures: 2 });
+	});
+
+	it('records a token Marquee answered 401 for, then parks the handle', async () => {
+		const upstream = upstreams();
+		const marquee = vi.fn(async () => new Response('nope', { status: 401 }));
+		const { room: handle, kv } = room({ marquee: { fetch: marquee } as unknown as Fetcher });
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await handle.alarm();
+
+		expect((await readBridge(kv, HANDLE))?.authFailedAt).toEqual(expect.any(String));
+		// The pass that met the rejection failed; the block belongs to the one that refuses to run.
+		expect(await statusOf(handle)).toMatchObject({ blocked: null, consecutiveFailures: 1 });
+
+		await handle.alarm();
+		const parked = await statusOf(handle);
+		expect(parked).toMatchObject({ blocked: 'auth-failed', consecutiveFailures: 0 });
+		expect(marquee).toHaveBeenCalledTimes(1);
+	});
+
+	// Recovery is one step: re-pairing writes a fresh record and nudges the room, and the first alarm
+	// after it runs a real pass — so the block must clear rather than outlive the pairing that fixed it.
+	it('runs a real pass once the record no longer records a rejection', async () => {
+		const upstream = upstreams();
+		const { room: handle, kv } = room({
+			bridge: { ...record, authFailedAt: '2024-02-01T00:00:00.000Z' },
+			marquee: upstream.marquee
+		});
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await handle.alarm();
+		expect(await statusOf(handle)).toMatchObject({ blocked: 'auth-failed' });
+
+		// What re-pairing does to the record.
+		await kv.put(`handle:${HANDLE}`, JSON.stringify(record));
+		await handle.alarm();
+
+		await expect(statusOf(handle)).resolves.toMatchObject({
+			blocked: null,
+			lastCounts: { applied: 1, conflicted: 0, skipped: 0 },
+			consecutiveFailures: 0
+		});
 	});
 
 	it('survives a Stremio refusal, records it, and backs off', async () => {
