@@ -8,8 +8,8 @@
 import { adaptEntries } from './adapt';
 import { type CinemetaClient, videoKeys } from './cinemeta';
 import { type MarqueeClient, applyCommands, listLibrary } from './marquee';
-import type { PassCounts } from './pass-schedule';
-import { planReconcile, type Snapshot, type StremioItem } from './reconcile';
+import type { PassCounts, PlanSample } from './pass-schedule';
+import { planReconcile, type ReconcilePlan, type Snapshot, type StremioItem } from './reconcile';
 import { type StremioClient, datastoreGet, datastoreMeta, datastorePut } from './stremio';
 
 /**
@@ -33,6 +33,9 @@ export const CATALOGUE_LOOKUPS_MAX = 10;
  */
 export const WRITES_MAX = 750;
 
+/** How much of a dry run's plan the status carries: the first few of each, never the whole library. */
+const PLAN_SAMPLE_MAX = 5;
+
 /** Where a pass keeps the series orderings it has already looked up. */
 export interface OrderingStore {
 	/** The orderings already known for these series ids. An id with no entry is looked up. */
@@ -49,11 +52,22 @@ export interface PassInput {
 	stremio: StremioClient;
 	cinemeta: CinemetaClient;
 	marquee: MarqueeClient;
+	/** Compute the whole plan and apply none of it — how a deployment is observed before it writes. */
+	dryRun?: boolean;
 }
 
 export interface PassResult {
-	/** The agreement to record. Persist it only once this pass has returned. */
-	snapshot: Snapshot;
+	/**
+	 * The agreement to record. Persist it only once this pass has returned. **Null on a dry run,** which
+	 * agreed on nothing: recording that agreement would make the next real pass believe the writes it
+	 * would have made had already been made, and skip them.
+	 */
+	snapshot: Snapshot | null;
+	/**
+	 * On a dry run, what it would have applied — capped, for the status route. `null` for a pass that
+	 * wrote, which is why a non-null value is also the marker that this was a dry run.
+	 */
+	plan: PlanSample | null;
 	counts: PassCounts;
 	/** The plan hit `WRITES_MAX`: more is owed, so the next pass should follow on soon. */
 	truncated: boolean;
@@ -89,6 +103,8 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 		maxWrites: WRITES_MAX
 	});
 
+	if (input.dryRun) return dryRun(plan, adapted.skipped);
+
 	await datastorePut(input.stremio, plan.puts);
 	const commands = await applyCommands(input.marquee, plan.commands);
 
@@ -114,12 +130,41 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 
 	return {
 		snapshot: plan.snapshot,
+		plan: null,
 		truncated: plan.truncated,
 		counts: {
 			applied: plan.puts.length + commands.applied,
 			conflicted: plan.conflicts.length + commands.failed.length,
 			skipped: adapted.skipped.noImdbId + adapted.skipped.noEpisodeState
 		}
+	};
+}
+
+/**
+ * A plan nobody applied: the counts it planned, the sample of it, and no agreement to record. It
+ * returns before the orderings are written too — a dry run reads, and leaves every key as it was.
+ */
+function dryRun(
+	plan: ReconcilePlan,
+	skipped: { noImdbId: number; noEpisodeState: number }
+): PassResult {
+	return {
+		snapshot: null,
+		plan: {
+			puts: plan.puts.slice(0, PLAN_SAMPLE_MAX).map((item) => ({
+				id: item._id,
+				removed: item.removed,
+				watched: item.state?.watched ?? ''
+			})),
+			commands: plan.commands.slice(0, PLAN_SAMPLE_MAX)
+		},
+		// What the same input applies once the switch is off, so the two are comparable by eye.
+		counts: {
+			applied: plan.puts.length + plan.commands.length,
+			conflicted: plan.conflicts.length,
+			skipped: skipped.noImdbId + skipped.noEpisodeState
+		},
+		truncated: plan.truncated
 	};
 }
 

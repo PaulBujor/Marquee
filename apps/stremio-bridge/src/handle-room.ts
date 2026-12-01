@@ -77,12 +77,15 @@ export class HandleRoom extends DurableObject<Env> {
 		}
 
 		const counts = result?.counts ?? ZERO_COUNTS;
-		const status = afterRun(previous, new Date().toISOString(), error, counts);
+		const plan = result?.plan ?? null;
+		const status = afterRun(previous, new Date().toISOString(), error, counts, plan);
 		await this.ctx.storage.put(STATUS_KEY, status);
 
 		// A truncated plan is work still owed, so it is followed on inside the nudge window; the daily
-		// floor is for a handle whose outbound side has nothing to wait for.
-		const delay = result?.truncated ? NUDGE_MS : rearmDelayMs(status.consecutiveFailures);
+		// floor is for a handle whose outbound side has nothing to wait for. Not for a dry run, whose
+		// plan never drains — following on would re-plan the same truncation every nudge window for ever.
+		const delay =
+			result?.truncated && plan === null ? NUDGE_MS : rearmDelayMs(status.consecutiveFailures);
 		// A pending alarm earlier than the safety net is a nudge that arrived while the pass was
 		// running — the echo of the very change that prompted it — and that is fresher news than this
 		// schedule. Pushing it out would leave the user's own change waiting for a day.
@@ -96,6 +99,10 @@ export class HandleRoom extends DurableObject<Env> {
 				`[room] ${where} pass failed (${status.consecutiveFailures} in a row): ${error}`
 			);
 		else if (!result) console.log(`[room] ${where} pass skipped: nothing to reconcile with`);
+		else if (plan)
+			console.log(
+				`[room] ${where} dry run: ${counts.applied} would be applied, ${counts.conflicted} conflicted, ${counts.skipped} skipped`
+			);
 		else
 			console.log(
 				`[room] ${where} pass: ${counts.applied} applied, ${counts.conflicted} conflicted, ${counts.skipped} skipped`
@@ -128,13 +135,15 @@ export class HandleRoom extends DurableObject<Env> {
 				orderings: orderingStore(this.ctx.storage),
 				stremio: { stremioApi: this.env.STREMIO_API_URL, authKey: bridge.stremioAuthKey },
 				cinemeta: { cinemetaApi: CINEMETA_API_URL },
-				marquee: { marqueeUrl: bridge.marqueeUrl, token: bridge.marqueeToken }
+				marquee: { marqueeUrl: bridge.marqueeUrl, token: bridge.marqueeToken },
+				dryRun: this.env.DRY_RUN === '1'
 			});
 
 			// Recorded once the writes have gone out: a pass that threw records nothing, and the next one
 			// re-plans from the previous agreement. A command Marquee refuses does not hold it back — the
-			// merge sees Marquee behind it on the next pass and tries again.
-			await writeSnapshot(this.ctx.storage, result.snapshot);
+			// merge sees Marquee behind it on the next pass and tries again. A dry run hands back no
+			// agreement at all, so nothing is recorded for the writes it did not make.
+			if (result.snapshot) await writeSnapshot(this.ctx.storage, result.snapshot);
 			return result;
 		} catch (thrown) {
 			// The one failure with a decision in it: a rejected token never heals by being retried, so
