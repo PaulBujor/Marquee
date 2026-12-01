@@ -77,8 +77,6 @@ export type ConflictReason =
 	| 'no-video-keys'
 	/** A serialized bitfield that cannot be read against the ordering we have. */
 	| 'unreadable-watched'
-	/** Marquee knows a title Stremio has never had; a put would have to invent the item. */
-	| 'not-in-stremio'
 	/** Stremio moved away from the snapshot; that change belongs to the inbound queue. */
 	| 'stremio-changed';
 
@@ -91,6 +89,13 @@ export interface Conflict {
 export interface ReconcilePlan {
 	/** Full items for `datastorePut`, changed ones only. */
 	puts: StremioItem[];
+	/**
+	 * Titles Marquee tracks that Stremio has never had: an item to add, not one to echo. The intent
+	 * only — building the item needs the catalogue's name and poster, which is not this module's.
+	 */
+	creates: MarqueeTitle[];
+	/** Creates left out by `CREATES_MAX`, planned again next pass rather than lost. */
+	createsCapped: number;
 	commands: LibraryCommand[];
 	/**
 	 * The agreement to record. Persist it only once every put and command above has been applied —
@@ -104,9 +109,16 @@ export interface ReconcilePlan {
 	 * catalogue only spends the pass's subrequests again for the same answer.
 	 */
 	staleOrderings: string[];
-	/** The plan hit `maxWrites`: the titles it left alone are planned again next pass. */
+	/** The plan hit `maxWrites` or `CREATES_MAX`: the titles it left alone are planned again next pass. */
 	truncated: boolean;
 }
+
+/**
+ * How many titles one plan may plan a create for. Each costs a catalogue look-up in `pass.ts`, which
+ * is a subrequest of the same invocation, so the ceiling that binds is really that one; this keeps a
+ * first pairing against a large list from planning a whole library's worth of items at once.
+ */
+export const CREATES_MAX = 25;
 
 /** Stremio's `series` is Marquee's `show`; `channel` and `tv` are out of scope for the merge. */
 const mediaType = (type: StremioItem['type']): MediaType | null => {
@@ -124,6 +136,8 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 	const items = new Map(input.items.map((item) => [item._id, item]));
 	const plan: ReconcilePlan = {
 		puts: [],
+		creates: [],
+		createsCapped: 0,
 		commands: [],
 		snapshot: { ...input.snapshot },
 		conflicts: [],
@@ -166,9 +180,25 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 		}
 
 		if (!item) {
-			// Stremio never had this title, so there is nothing to echo: the put would have to invent
-			// the item (its name, poster and own state fields), which the merge never does.
-			conflict(agreed ? 'stremio-changed' : 'not-in-stremio');
+			// A title Marquee tracks that Stremio has never had is the one gap a write can close, and it is
+			// a create rather than a put: there is no item to echo, so `pass.ts` builds it from the
+			// catalogue. A tombstone is never created — Marquee took it off the list, so both sides already
+			// agree it is not in the library, and the snapshot has nothing left to record.
+			if (!title || title.removed) {
+				delete plan.snapshot[id];
+				continue;
+			}
+
+			if (plan.creates.length >= CREATES_MAX) {
+				plan.createsCapped += 1;
+				plan.truncated = true;
+				continue;
+			}
+
+			// Left unagreed, like a put: an agreement is recorded only once the item exists, which is what
+			// `pass.ts` does after the write. A plan for a create that was never applied is then simply
+			// planned again, instead of leaving a dangling agreement to confuse the next pass.
+			if (budgeted()) plan.creates.push(title);
 			continue;
 		}
 

@@ -52,6 +52,21 @@ const entry = (overrides: Partial<LibraryEntry> = {}): LibraryEntry => ({
 	...overrides
 });
 
+/** Marquee's side of a movie, which carries no episode state and whose status is its watched bit. */
+const movieEntry = (overrides: Partial<LibraryEntry> = {}): LibraryEntry => ({
+	imdbId: MOVIE,
+	tracking: { mediaId: 'media-2', status: 'completed', removed: false },
+	media: { id: 'media-2', type: 'movie' },
+	episodes: null,
+	...overrides
+});
+
+/** The item a pass wrote to Stremio, as Stremio stores it. */
+function written(account: { requests: { url: string; body: Record<string, unknown> }[] }) {
+	const puts = account.requests.filter(({ url }) => url.endsWith('/datastorePut'));
+	return puts.flatMap(({ body }) => (body.changes ?? []) as LibraryItem[]);
+}
+
 /** Marquee's two calls, routed by method: the paged read, then the batch of commands. */
 function marqueeApi(options: { entries?: LibraryEntry[]; status?: number } = {}) {
 	const requests: { method: string; body: unknown }[] = [];
@@ -95,6 +110,8 @@ interface PassOptions {
 	entries?: LibraryEntry[];
 	snapshot?: Snapshot;
 	series?: Record<string, string[]>;
+	movies?: string[];
+	names?: Record<string, string>;
 	known?: Record<string, string[]>;
 	marqueeStatus?: number;
 	dryRun?: boolean;
@@ -104,7 +121,9 @@ interface PassOptions {
 function run(options: PassOptions = {}) {
 	const account = stremioAccountApi({ authKey: AUTH_KEY, items: options.items ?? [] });
 	const catalogue = cinemetaApi({
-		series: options.series ?? { [SERIES]: KEYS, [OTHER_SERIES]: OTHER_KEYS }
+		series: options.series ?? { [SERIES]: KEYS, [OTHER_SERIES]: OTHER_KEYS },
+		movies: options.movies,
+		names: options.names
 	});
 	const marquee = marqueeApi({ entries: options.entries ?? [], status: options.marqueeStatus });
 	const { store, orderings } = memoryOrderings(options.known);
@@ -137,7 +156,7 @@ describe('what a pass writes', () => {
 		// `datastorePut` replaces, so the write carries every field the merge did not decide.
 		expect(put.changes[0]).toMatchObject({ _id: SERIES, name: 'Breaking Bad', type: 'series' });
 		expect(bitfield.decode(put.changes[0]?.state.watched ?? '')).toEqual([KEYS[0], KEYS[2]]);
-		expect(result.counts).toEqual({ applied: 1, conflicted: 0, skipped: 0 });
+		expect(result.counts).toEqual({ applied: 1, created: 0, conflicted: 0, skipped: 0 });
 		expect(result.snapshot?.[SERIES]).toEqual({ removed: false, watched: [KEYS[0], KEYS[2]] });
 	});
 
@@ -152,7 +171,7 @@ describe('what a pass writes', () => {
 		expect(batch?.body).toEqual({
 			items: [{ type: 'movie', id: MOVIE, removed: false, status: 'completed' }]
 		});
-		expect(result.counts).toEqual({ applied: 1, conflicted: 0, skipped: 0 });
+		expect(result.counts).toEqual({ applied: 1, created: 0, conflicted: 0, skipped: 0 });
 	});
 
 	it('writes nothing when both sides already agree', async () => {
@@ -172,7 +191,108 @@ describe('what a pass writes', () => {
 	it('counts the titles the merge never saw', async () => {
 		const { pass } = run({ entries: [entry({ imdbId: null }), entry({ episodes: null })] });
 
-		expect((await pass).counts).toEqual({ applied: 0, conflicted: 0, skipped: 2 });
+		expect((await pass).counts).toEqual({ applied: 0, created: 0, conflicted: 0, skipped: 2 });
+	});
+});
+
+describe('adding a title only Marquee has', () => {
+	// `datastorePut` replaces, and a create has no item to echo, so the whole item is supplied here —
+	// from the catalogue, which is what Stremio itself would render.
+	it('creates the item from the catalogue, with the bitfield Marquee holds', async () => {
+		const { pass, account } = run({
+			entries: [movieEntry()],
+			movies: [MOVIE],
+			names: { [MOVIE]: 'The Matrix' }
+		});
+
+		const result = await pass;
+		const [item] = written(account);
+
+		expect(item).toMatchObject({
+			_id: MOVIE,
+			name: 'The Matrix',
+			type: 'movie',
+			posterShape: 'poster',
+			removed: false,
+			temp: false
+		});
+		expect(item?.poster).toContain(MOVIE);
+		expect(item?.state.video_id).toBe(MOVIE);
+		expect(watchedBitfield([MOVIE]).decode(item?.state.watched ?? '')).toEqual([MOVIE]);
+		expect(result.counts).toEqual({ applied: 1, created: 1, conflicted: 0, skipped: 0 });
+		// An agreement, because Stremio now holds the item: the next pass reads it and writes nothing.
+		expect(result.snapshot?.[MOVIE]).toEqual({ removed: false, watched: [MOVIE] });
+
+		const again = run({ items: [item!], entries: [movieEntry()], snapshot: result.snapshot ?? {} });
+
+		expect((await again.pass).counts).toEqual({
+			applied: 0,
+			created: 0,
+			conflicted: 0,
+			skipped: 0
+		});
+		expect(written(again.account)).toEqual([]);
+	});
+
+	it('creates a series against the ordering it looked up, and keeps that ordering', async () => {
+		const { pass, account, catalogue, orderings } = run({
+			entries: [entry({ episodes: [{ season: 1, episode: 3, watched: true }] })],
+			names: { [SERIES]: 'Game of Thrones' }
+		});
+
+		const result = await pass;
+		const [item] = written(account);
+
+		expect(item).toMatchObject({ _id: SERIES, name: 'Game of Thrones', type: 'series' });
+		// A series is indexed by the catalogue's ordering, not by its own id.
+		expect(watchedBitfield(KEYS).decode(item?.state.watched ?? '')).toEqual([KEYS[2]]);
+		expect(result.counts.created).toBe(1);
+		expect(catalogue.requests).toEqual([`${CATALOGUE}/meta/series/${SERIES}.json`]);
+		// Kept, so a series added here never costs a second look-up on the next pass.
+		expect(orderings.get(SERIES)).toEqual(KEYS);
+	});
+
+	// Star Wars: Starfighter has a TMDB entry and no Cinemeta one: nothing to render, so nothing to add.
+	it('skips a title the catalogue does not carry, without writing or conflicting', async () => {
+		const { pass, account } = run({ entries: [movieEntry()] });
+
+		const result = await pass;
+
+		expect(written(account)).toEqual([]);
+		expect(result.counts).toEqual({ applied: 0, created: 0, conflicted: 0, skipped: 1 });
+		// No item, so nothing is agreed on: the next pass plans the same create.
+		expect(result.snapshot).toEqual({});
+	});
+
+	// Never a bitfield with nothing in it: without the ordering the watched set has nowhere to sit.
+	it('conflicts on a series the catalogue lists no videos for, and writes nothing', async () => {
+		const { pass, account } = run({ entries: [entry()], series: { [SERIES]: [] } });
+
+		const result = await pass;
+
+		expect(written(account)).toEqual([]);
+		expect(result.counts).toEqual({ applied: 0, created: 0, conflicted: 1, skipped: 0 });
+		expect(result.snapshot).toEqual({});
+	});
+
+	// A create costs one catalogue look-up, so the same ceiling bounds them: what does not fit is owed.
+	it('spends one look-up per create, and defers the ones past the ceiling', async () => {
+		const ids = Array.from(
+			{ length: CATALOGUE_LOOKUPS_MAX + 1 },
+			(_, index) => `tt${50_000_000 + index}`
+		);
+		const { pass, catalogue } = run({
+			entries: ids.map((imdbId) => movieEntry({ imdbId })),
+			movies: ids
+		});
+
+		const result = await pass;
+
+		// One look-up each, up to the ceiling: the last title is deferred rather than looked up.
+		expect(catalogue.requests).toHaveLength(CATALOGUE_LOOKUPS_MAX);
+		expect(result.counts.created).toBe(CATALOGUE_LOOKUPS_MAX);
+		// More is owed, so the room follows the pass on instead of waiting for the daily floor.
+		expect(result.truncated).toBe(true);
 	});
 });
 
@@ -210,7 +330,7 @@ describe('the catalogue ordering', () => {
 
 		const result = await pass;
 
-		expect(result.counts).toEqual({ applied: 0, conflicted: 1, skipped: 0 });
+		expect(result.counts).toEqual({ applied: 0, created: 0, conflicted: 1, skipped: 0 });
 		expect(account.requests.some(({ url }) => url.endsWith('/datastorePut'))).toBe(false);
 		// Nothing is agreed on a title whose watched set could not be read.
 		expect(result.snapshot).toEqual({});
@@ -358,6 +478,25 @@ describe('a dry run', () => {
 		expect(result.snapshot).toBeNull();
 		expect(result.plan).not.toBeNull();
 		expect(orderings.size).toBe(0);
+	});
+
+	// What a dry run shows for a title Stremio has never had: a create, named from the catalogue, and
+	// no write — the plan is what the next armed pass would apply.
+	it('reports the creates it would make, and makes none', async () => {
+		const { pass, account, catalogue } = run({
+			entries: [movieEntry()],
+			movies: [MOVIE],
+			names: { [MOVIE]: 'The Matrix' },
+			dryRun: true
+		});
+
+		const result = await pass;
+
+		expect(result.plan?.creates).toEqual([{ id: MOVIE, name: 'The Matrix', type: 'movie' }]);
+		expect(result.counts).toEqual({ applied: 1, created: 1, conflicted: 0, skipped: 0 });
+		expect(written(account)).toEqual([]);
+		// Read, not written: the look-up is spent, the ordering it found is not stored.
+		expect(catalogue.requests).toEqual([`${CATALOGUE}/meta/movie/${MOVIE}.json`]);
 	});
 
 	it('samples the plan rather than carrying the whole library', async () => {

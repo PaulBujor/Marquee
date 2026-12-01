@@ -10,6 +10,7 @@ import {
 	coalescedAlarmAt,
 	rearmDelayMs,
 	statusFrom,
+	type PlanSample,
 	type RoomStatus
 } from './pass-schedule';
 
@@ -96,9 +97,10 @@ describe('statusFrom', () => {
 			version: STATUS_VERSION,
 			lastRunAt: '2026-01-01T00:00:00ISO',
 			lastAppliedAt: '2026-01-02T00:00:00ISO',
-			lastCounts: { applied: 3, conflicted: 1, skipped: 2 },
+			lastCounts: { applied: 3, created: 1, conflicted: 1, skipped: 2 },
 			lastPlan: {
 				puts: [{ id: 'tt0133093', removed: false, watched: 'tt0133093:1:1w' }],
+				creates: [{ id: 'tt0903747', name: 'Breaking Bad', type: 'show' }],
 				commands: [{ type: 'movie', id: 'tt0133093', status: 'completed' }],
 				conflicts: [{ id: 'tt0903747', reason: 'no-video-keys' }]
 			},
@@ -129,6 +131,7 @@ describe('statusFrom', () => {
 
 		expect(statusFrom({ lastPlan: { puts, commands } }).lastPlan).toEqual({
 			puts,
+			creates: [],
 			commands,
 			conflicts: []
 		});
@@ -172,7 +175,7 @@ describe('afterRun', () => {
 	const previous = statusFrom({ consecutiveFailures: 2, lastError: 'earlier', lastRunAt: 'old' });
 
 	it('records a success and forgets the failures before it', () => {
-		const counts = { applied: 2, conflicted: 1, skipped: 3 };
+		const counts = { applied: 2, created: 1, conflicted: 1, skipped: 3 };
 		const status = afterRun(previous, 'now-ish', null, counts);
 
 		expect(status).toEqual({
@@ -223,14 +226,16 @@ describe('afterRun', () => {
 
 		expect(afterRun(applied, 'now-ish', null, ZERO_COUNTS).lastAppliedAt).toBe('yesterday');
 		expect(
-			afterRun(applied, 'now-ish', 'boom', { applied: 1, conflicted: 0, skipped: 0 }).lastAppliedAt
+			afterRun(applied, 'now-ish', 'boom', { applied: 1, created: 0, conflicted: 0, skipped: 0 })
+				.lastAppliedAt
 		).toBe('now-ish');
 	});
 
 	// A dry run's counts are what it planned, so they never move a timestamp that means "written".
 	it('records a sample, and leaves the last applied time alone for it', () => {
-		const plan = {
+		const plan: PlanSample = {
 			puts: [{ id: 'tt0133093', removed: false, watched: 'tt0133093:1:1w' }],
+			creates: [{ id: 'tt0903747', name: 'Breaking Bad', type: 'show' }],
 			commands: [],
 			conflicts: []
 		};
@@ -238,7 +243,7 @@ describe('afterRun', () => {
 			{ ...previous, lastAppliedAt: 'yesterday' },
 			'now-ish',
 			null,
-			{ applied: 1, conflicted: 0, skipped: 0 },
+			{ applied: 1, created: 0, conflicted: 0, skipped: 0 },
 			plan
 		);
 

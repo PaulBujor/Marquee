@@ -6,11 +6,25 @@
  * `handle-room.ts` owns only the storage, the alarm and the KV record.
  */
 import { adaptEntries } from './adapt';
-import { type CinemetaClient, videoKeys } from './cinemeta';
+import { type CinemetaClient, type CinemetaMeta, metaOf, videoKeys } from './cinemeta';
 import { type MarqueeClient, applyCommands, listLibrary } from './marquee';
 import type { PassCounts, PlanSample } from './pass-schedule';
-import { planReconcile, type ReconcilePlan, type Snapshot, type StremioItem } from './reconcile';
-import { type StremioClient, datastoreGet, datastoreMeta, datastorePut } from './stremio';
+import {
+	planReconcile,
+	type Conflict,
+	type MarqueeTitle,
+	type ReconcilePlan,
+	type Snapshot,
+	type StremioItem
+} from './reconcile';
+import {
+	type LibraryItem,
+	type StremioClient,
+	datastoreGet,
+	datastoreMeta,
+	datastorePut
+} from './stremio';
+import { encode } from './watched-field';
 
 /**
  * A pass shares one invocation's subrequest ceiling — 50 on the Free plan — between two account
@@ -75,7 +89,10 @@ export interface PassResult {
 	 */
 	plan: PlanSample | null;
 	counts: PassCounts;
-	/** The plan hit `WRITES_MAX`: more is owed, so the next pass should follow on soon. */
+	/**
+	 * The plan hit a ceiling — `WRITES_MAX`, `CREATES_MAX`, or the look-ups a create needs: more is
+	 * owed, so the next pass should follow on soon.
+	 */
 	truncated: boolean;
 }
 
@@ -109,10 +126,23 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 		maxWrites: WRITES_MAX
 	});
 
-	if (input.dryRun) return dryRun(plan, adapted.skipped);
+	const creates = await createItems(
+		input.cinemeta,
+		plan.creates,
+		plan.conflicts,
+		fetched,
+		CATALOGUE_LOOKUPS_MAX - fetched.size
+	);
 
-	await datastorePut(input.stremio, plan.puts);
+	if (input.dryRun) return dryRun(plan, creates, adapted.skipped);
+
+	await datastorePut(input.stremio, [...plan.puts, ...creates.created.map(({ item }) => item)]);
 	const commands = await applyCommands(input.marquee, plan.commands);
+
+	// Recorded only now: a create is an agreement once Stremio holds the item, and the plan deliberately
+	// left it out so a create that never happened is planned again instead of being believed applied.
+	for (const { item, watched } of creates.created)
+		plan.snapshot[item._id] = { removed: false, watched };
 
 	// An ordering we already had that no longer fits the field Stremio holds is the catalogue having
 	// grown, so it is looked up again once. One fetched this pass is not dropped: it is current, so
@@ -137,13 +167,111 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 	return {
 		snapshot: plan.snapshot,
 		plan: null,
-		truncated: plan.truncated,
+		// A create the look-up ceiling left over is work owed, exactly like a put beyond `WRITES_MAX`.
+		truncated: plan.truncated || creates.deferred > 0,
 		counts: {
-			applied: plan.puts.length + commands.applied,
+			applied: plan.puts.length + creates.created.length + commands.applied,
+			created: creates.created.length,
 			conflicted: plan.conflicts.length + commands.failed.length,
-			skipped: adapted.skipped.noImdbId + adapted.skipped.noEpisodeState
+			skipped: adapted.skipped.noImdbId + adapted.skipped.noEpisodeState + creates.notOnPlatform
 		}
 	};
+}
+
+/** One create, built: the title it came from, the item Stremio will hold, and the field's watched set. */
+interface CreatedItem {
+	title: MarqueeTitle;
+	item: LibraryItem;
+	watched: string[];
+}
+
+/** What the create half of a pass resolved, and what it could not. */
+interface CreateOutcome {
+	created: CreatedItem[];
+	/** Titles Cinemeta does not carry, so Stremio cannot render them: skipped, never a conflict. */
+	notOnPlatform: number;
+	/** Creates the look-up ceiling left for a later pass. */
+	deferred: number;
+}
+
+/**
+ * Builds the item for each create intent. The merge names the title and the watched set; everything a
+ * library view renders comes from the catalogue, and one look-up per title spends the same per-pass
+ * ceiling the orderings do — so what does not fit is left for the next pass rather than guessed at.
+ */
+async function createItems(
+	cinemeta: CinemetaClient,
+	titles: MarqueeTitle[],
+	conflicts: Conflict[],
+	orderings: Map<string, string[]>,
+	maxLookups: number
+): Promise<CreateOutcome> {
+	const outcome: CreateOutcome = { created: [], notOnPlatform: 0, deferred: 0 };
+	let lookups = 0;
+
+	for (const title of titles) {
+		if (lookups >= maxLookups) {
+			outcome.deferred += 1;
+			continue;
+		}
+
+		const type = title.type === 'movie' ? 'movie' : 'series';
+		const meta = await metaOf(cinemeta, type, title.id);
+		lookups += 1;
+
+		if (!meta) {
+			outcome.notOnPlatform += 1;
+			continue;
+		}
+
+		// A movie's bitfield is indexed by its own id, so one bit needs no catalogue ordering.
+		if (type === 'movie') {
+			outcome.created.push(createItem(title, meta, [title.id]));
+			continue;
+		}
+
+		// Never created with an empty bitfield: without the ordering, the watched set has nowhere to sit.
+		if (meta.videos.length === 0) {
+			conflicts.push({ id: title.id, reason: 'no-video-keys' });
+			continue;
+		}
+
+		// Kept for the next pass as well, so a series added here never costs a second look-up.
+		orderings.set(title.id, meta.videos);
+		outcome.created.push(createItem(title, meta, meta.videos));
+	}
+
+	return outcome;
+}
+
+/**
+ * One item, complete enough for Stremio to render and to read back: a create is a `datastorePut` of a
+ * whole item, so every field the merge would otherwise echo has to be supplied here instead.
+ */
+function createItem(title: MarqueeTitle, meta: CinemetaMeta, keys: string[]): CreatedItem {
+	// An episode the catalogue does not list has no bit to sit on, so it is dropped rather than guessed
+	// at — the same rule the merge applies to a union.
+	const universe = new Set(keys);
+	const watched = title.watched.filter((key) => universe.has(key));
+	const now = new Date().toISOString();
+
+	const item: LibraryItem = {
+		_id: title.id,
+		name: meta.name,
+		type: title.type === 'movie' ? 'movie' : 'series',
+		removed: false,
+		temp: false,
+		_ctime: now,
+		_mtime: now,
+		state: { watched: encode(keys, watched), video_id: keys[0] ?? title.id }
+	};
+
+	if (meta.poster) {
+		item.poster = meta.poster;
+		item.posterShape = 'poster';
+	}
+
+	return { title, item, watched };
 }
 
 /**
@@ -152,6 +280,7 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
  */
 function dryRun(
 	plan: ReconcilePlan,
+	creates: CreateOutcome,
 	skipped: { noImdbId: number; noEpisodeState: number }
 ): PassResult {
 	return {
@@ -162,16 +291,22 @@ function dryRun(
 				removed: item.removed,
 				watched: item.state?.watched ?? ''
 			})),
+			creates: creates.created.slice(0, PLAN_SAMPLE_MAX).map(({ item, title }) => ({
+				id: item._id,
+				name: item.name,
+				type: title.type
+			})),
 			commands: plan.commands.slice(0, PLAN_SAMPLE_MAX),
 			conflicts: plan.conflicts.slice(0, CONFLICT_SAMPLE_MAX)
 		},
 		// What the same input applies once the switch is off, so the two are comparable by eye.
 		counts: {
-			applied: plan.puts.length + plan.commands.length,
+			applied: plan.puts.length + creates.created.length + plan.commands.length,
+			created: creates.created.length,
 			conflicted: plan.conflicts.length,
-			skipped: skipped.noImdbId + skipped.noEpisodeState
+			skipped: skipped.noImdbId + skipped.noEpisodeState + creates.notOnPlatform
 		},
-		truncated: plan.truncated
+		truncated: plan.truncated || creates.deferred > 0
 	};
 }
 

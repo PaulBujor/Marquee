@@ -5,6 +5,7 @@
  * and none of that runs outside workerd. Everything a room decides is here instead, so the
  * schedule is table-testable and the object itself only has to store and arm.
  */
+import type { MediaType } from './addon';
 import type { LibraryCommand } from './marquee';
 import type { Conflict } from './reconcile';
 
@@ -56,13 +57,16 @@ export const STATUS_VERSION = 2;
 
 /** What one pass did, by outcome. A title in `conflicted` was deliberately not decided; see `reconcile`. */
 export interface PassCounts {
+	/** Every write the pass made: an item replaced, an item added, or a change told to Marquee. */
 	applied: number;
+	/** How many of `applied` were titles Stremio did not have, so an added item rather than a put. */
+	created: number;
 	conflicted: number;
 	skipped: number;
 }
 
 /** A pass that did nothing — a handle with no work, or one whose pass had not got that far. */
-export const ZERO_COUNTS: PassCounts = { applied: 0, conflicted: 0, skipped: 0 };
+export const ZERO_COUNTS: PassCounts = { applied: 0, created: 0, conflicted: 0, skipped: 0 };
 
 /**
  * What a dry run would have written, capped: enough of the plan for a human to recognise it, never
@@ -71,6 +75,11 @@ export const ZERO_COUNTS: PassCounts = { applied: 0, conflicted: 0, skipped: 0 }
 export interface PlanSample {
 	/** Titles whose Stremio record would be replaced, with the field it would carry. */
 	puts: { id: string; removed: boolean; watched: string }[];
+	/**
+	 * Titles that would be added to Stremio: what a dry run shows instead of a put, because there is no
+	 * item to echo. The catalogue is what names and renders them, so only a title it carries is here.
+	 */
+	creates: { id: string; name: string; type: MediaType }[];
 	/** The changes Marquee would be told about; the intent itself says what changes. */
 	commands: LibraryCommand[];
 	/**
@@ -191,10 +200,12 @@ function planFrom(stored: unknown): PlanSample | null {
 
 	if (!Array.isArray(value.puts) || !Array.isArray(value.commands)) return null;
 
-	// A sample stored before conflicts were recorded keeps its two lists and reports none: the counts
-	// beside it still say how many there were, and dropping the sample would lose what it does explain.
+	// A sample stored before conflicts or creates were recorded keeps the lists it does have and reports
+	// none of the one it lacks: the counts beside it still say how many there were, and dropping the
+	// sample would lose what it does explain.
 	return {
 		puts: value.puts as PlanSample['puts'],
+		creates: Array.isArray(value.creates) ? (value.creates as PlanSample['creates']) : [],
 		commands: value.commands as PlanSample['commands'],
 		conflicts: Array.isArray(value.conflicts) ? (value.conflicts as PlanSample['conflicts']) : []
 	};
@@ -209,8 +220,10 @@ function countsFrom(stored: unknown): PassCounts | null {
 	const applied = count(value.applied);
 	const conflicted = count(value.conflicted);
 	const skipped = count(value.skipped);
+	// A record written before creates were counted made none of them, which is what zero says.
+	const created = count(value.created) ?? 0;
 
 	return applied === null || conflicted === null || skipped === null
 		? null
-		: { applied, conflicted, skipped };
+		: { applied, created, conflicted, skipped };
 }
