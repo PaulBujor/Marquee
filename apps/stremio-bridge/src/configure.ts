@@ -111,6 +111,8 @@ border-radius:8px;padding:10px 12px;font-size:.8125rem;margin:8px 0}
 code.inline{display:inline;padding:0;border:0;background:none;font-size:inherit}
 .error{color:#f0b429}
 .hint{font-size:.8125rem;color:#8b949e;margin:6px 0 0}
+details{margin:8px 0 0;font-size:.8125rem;color:#8b949e}
+summary{cursor:pointer}
 `.trim();
 
 const HEADERS: Record<string, string> = {
@@ -148,64 +150,90 @@ function page(title: string, main: string, status = 200): Response {
 export interface FormOptions {
 	/** The error to show, and the field it belongs under. */
 	error?: { field: PairingInputKey; message: string };
-	/** The handle already holds a record: the only options are rotate the Stremio key, or disconnect. */
+	/** The handle already holds a record: the form can only re-key it, or disconnect it. */
 	paired?: boolean;
 	/** Marquee rejected the stored token on this date; nothing from Stremio is being saved. */
 	authFailedAt?: string;
 	status?: number;
 }
 
+/** `authFailedAt` is machine state; the sentence it lands in is read by a person. */
+const DATE_FORMAT = new Intl.DateTimeFormat('en-GB', {
+	dateStyle: 'medium',
+	timeStyle: 'short',
+	timeZone: 'UTC'
+});
+
+function humanTime(iso: string): string {
+	const date = new Date(iso);
+	return Number.isNaN(date.valueOf()) ? 'an unknown date' : `${DATE_FORMAT.format(date)} UTC`;
+}
+
 export function renderForm(handle: string, options: FormOptions = {}): Response {
 	const { error, paired = false, authFailedAt, status = error ? 400 : 200 } = options;
 
-	// The rejected-token state is reported first: it means every event is being discarded.
+	// The rejected-token state leads: every event is discarded until someone acts on it. Re-pairing
+	// needs the token the bridge was paired with, so a revoked one cannot be repaired here.
 	const rejected = authFailedAt
-		? `<p class="error">Marquee rejected this bridge's token on ${escapeHtml(
-				authFailedAt
-			)}. Nothing from Stremio is being saved. Start a new bridge and add it to Stremio again.</p>`
+		? `<p class="error">Marquee rejected this bridge's token on ${humanTime(authFailedAt)}, so
+ nothing from Stremio is being saved. This bridge cannot be repaired with a different token.</p>
+<a class="button" href="/configure">Start a new bridge</a>
+<p class="hint">A new bridge gets a new addon URL — add it in Stremio, then remove this one.</p>`
 		: '';
 
-	const message = `${rejected}${
-		error
-			? `<p class="error" data-field="${error.field}">${escapeHtml(error.message)}</p>`
+	// One state per paragraph: the banner above has already said what the rejected case is.
+	const intro = error
+		? `<p class="error" data-field="${error.field}">${escapeHtml(error.message)}</p>`
+		: rejected
+			? ''
 			: paired
-				? '<p>This bridge is already paired. Replace its Stremio auth key, or disconnect it.</p>'
-				: '<p>Connect this bridge to your Marquee account and your Stremio account.</p>'
-	}`;
+				? `<p>Paste this bridge's Marquee API token to change its Stremio key, or to disconnect it.</p>`
+				: '<p>Connect this bridge to your Marquee account and your Stremio account.</p>';
 
 	const token = `
 <label for="marqueeToken">Marquee API token</label>
 <input id="marqueeToken" name="marqueeToken" type="password" required autocomplete="off"
  spellcheck="false" placeholder="mqr_…">
-<p class="hint">${paired ? 'The token this bridge is already paired with — it is how you prove the bridge is yours.' : 'Marquee → Settings → API tokens → new token, labelled “Stremio”.'}</p>`;
+<p class="hint">${paired ? 'The token this bridge is paired with — it is how you prove the bridge is yours.' : 'Marquee → Settings → API tokens → new token, labelled “Stremio”.'}</p>`;
 
 	const stremioKey = `
 <label for="stremioAuthKey">Stremio auth key</label>
-<input id="stremioAuthKey" name="stremioAuthKey" type="password" required autocomplete="off"
- spellcheck="false">
-<p class="hint">Stremio on the web → DevTools → Application → Local Storage → <code
- class="inline">authKey</code>.</p>`;
+<input id="stremioAuthKey" name="stremioAuthKey" type="password"${paired ? '' : ' required'}
+ autocomplete="off" spellcheck="false">
+${paired ? '<p class="hint">Leave it blank to keep the key this bridge already uses.</p>' : ''}
+<details>
+<summary>Where do I find the Stremio auth key?</summary>
+<p>Stremio on the web → DevTools → Application → Local Storage → <code class="inline">authKey</code>.</p>
+</details>`;
 
+	// Two “start a new bridge” sentences on one screen read as a stutter, and the rejected banner
+	// has already given that advice.
+	const bridge = `<p class="hint">${
+		authFailedAt
+			? ''
+			: 'Pairing a different Marquee account needs a new bridge — a handle can only be changed by whoever holds its token. '
+	}Bridge <code class="inline">${escapeHtml(handle)}</code></p>`;
+
+	// One form, one token: the submitting button names the action, and the token field is the proof
+	// for both. A second copy of the same input is what made this page read as a rendering bug.
 	const body = paired
-		? `${message}
+		? `${rejected}${intro}
 <form method="post">
 ${token}${stremioKey}
-<button type="submit">Replace the Stremio key</button>
+<button type="submit">Save</button>
+<button type="submit" class="secondary" name="action" value="unpair">Disconnect this bridge</button>
 </form>
-<form method="post">
-<input type="hidden" name="action" value="unpair">${token}
-<button type="submit" class="secondary">Disconnect this bridge</button>
-</form>
-<p class="hint">Want to pair a different Marquee account? Start a new bridge — a paired handle
- can only be changed by whoever holds its token. Bridge <code class="inline">${escapeHtml(handle)}</code></p>`
-		: `${message}
+${bridge}`
+		: `${intro}
 <form method="post">
 ${token}${stremioKey}
 <button type="submit">Connect</button>
 </form>
-<p class="hint">Bridge <code class="inline">${escapeHtml(handle)}</code></p>`;
+${bridge}`;
 
-	return page(paired ? 'Bridge already paired' : 'Connect Stremio', body, status);
+	const title = paired ? (authFailedAt ? 'Bridge not saving' : 'Bridge paired') : 'Connect Stremio';
+
+	return page(title, body, status);
 }
 
 export function renderResult(host: string, handle: string, options: { unpaired?: boolean } = {}) {

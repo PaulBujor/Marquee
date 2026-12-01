@@ -243,7 +243,7 @@ describe('deliver', () => {
 		expect(await deliver(bindings, inboundBody({ handle }))).toBe('ack');
 		const first = (await readBridge(bindings.BRIDGES, handle))?.authFailedAt;
 		expect(first).toEqual(expect.any(String));
-		expect(console.error).toHaveBeenCalledWith(expect.stringContaining('new bridge'));
+		expect(console.error).toHaveBeenCalledWith(expect.stringContaining('re-pair the bridge'));
 
 		// A second rejection must not rewrite the stamp: the first failure is the informative one.
 		await deliver(bindings, inboundBody({ handle }));
