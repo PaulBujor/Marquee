@@ -4,15 +4,22 @@ import { createTestDb } from '#lib/server/db/test-db.js';
 import {
 	episodes,
 	episodeWatches,
+	events,
 	media,
 	notificationLog,
 	pushSubscriptions,
 	tracking,
 	users
 } from '#lib/server/db/schema.js';
-import type { TrackingStatus } from '#lib/sync/events.js';
+import type { EventPayload, TrackingStatus } from '#lib/sync/events.js';
 import type { PushPayload, PushResult, PushSender, PushTarget } from './index';
-import { localDateHour, selectNotifiableEpisodes, sendNewReleaseDigest } from './digest';
+import {
+	localDateHour,
+	selectNotifiableEpisodes,
+	sendNewReleaseDigest,
+	summariseSyncedChanges,
+	type SyncedTitleChange
+} from './digest';
 
 type Db = ReturnType<typeof createTestDb>;
 
@@ -100,10 +107,31 @@ async function seedWatch(db: Db, mediaId: string, season: number, episode: numbe
 }
 
 let db: Db;
+let nextSequence = 1;
 beforeEach(async () => {
 	db = createTestDb();
+	nextSequence = 1;
 	await db.insert(users).values({ id: USER, email: 'u1@x.com', status: 'enabled' });
 });
+
+async function seedApiEvent(
+	type: 'tracking.added' | 'tracking.status_changed' | 'episode.watched' | 'episode.unwatched',
+	entityId: string,
+	payload: EventPayload = { status: 'watching' }
+): Promise<void> {
+	await db.insert(events).values({
+		id: `evt-${nextSequence}`,
+		userId: USER,
+		sequence: nextSequence++,
+		type,
+		entityId,
+		payload,
+		deviceId: 'bridge',
+		origin: 'api',
+		clientCreatedAt: NOW.getTime(),
+		serverReceivedAt: NOW
+	});
+}
 
 describe('localDateHour', () => {
 	it('resolves the local hour + date for a timezone', () => {
@@ -165,6 +193,53 @@ describe('selectNotifiableEpisodes', () => {
 			selectNotifiableEpisodes([wanted(null)], new Set(), new Map([['m1', '2026-07-27']]))
 		).toEqual([]);
 		expect(selectNotifiableEpisodes([wanted(null)], new Set(['m1']), new Map())).toHaveLength(1);
+	});
+});
+
+describe('summariseSyncedChanges', () => {
+	function change(title: string | null, changes: number, watchedEpisodes = 0): SyncedTitleChange {
+		return { entityId: title ?? 'gone', title, externalId: 'show/1396', changes, watchedEpisodes };
+	}
+
+	it('says nothing when nothing changed', () => {
+		expect(summariseSyncedChanges([])).toBeNull();
+	});
+
+	it('describes a single change', () => {
+		expect(summariseSyncedChanges([change('Breaking Bad', 1)])).toMatchObject({
+			title: 'Library updated',
+			body: '1 change synced from a connected app — Breaking Bad — 1 change',
+			url: '/title/show/1396'
+		});
+	});
+
+	it('names watched episodes by their own wording', () => {
+		expect(summariseSyncedChanges([change('Breaking Bad', 3, 3)])?.body).toBe(
+			'3 changes synced from a connected app — Breaking Bad — 3 episodes watched'
+		);
+	});
+
+	it('collapses several titles into one line, naming two of them', () => {
+		const payload = summariseSyncedChanges([
+			change('Breaking Bad', 3, 3),
+			change('Dune', 1),
+			change('Andor', 1)
+		]);
+		expect(payload?.body).toBe(
+			'5 changes synced from a connected app — Breaking Bad — 3 episodes watched; Dune — 1 change'
+		);
+		expect(payload?.url).toBe('/');
+	});
+
+	it('falls back to the count alone past the title cap', () => {
+		const many = Array.from({ length: 26 }, (_, i) => change(`Title ${i}`, 1));
+		expect(summariseSyncedChanges(many)?.body).toBe('25+ titles updated from a connected app');
+	});
+
+	it('never names a title it has no name for', () => {
+		expect(summariseSyncedChanges([change(null, 2)])?.body).toBe(
+			'2 changes synced from a connected app'
+		);
 	});
 });
 
@@ -558,5 +633,66 @@ describe('sendNewReleaseDigest', () => {
 		});
 		const logged = await db.select().from(notificationLog).where(eq(notificationLog.userId, USER));
 		expect(logged).toHaveLength(4);
+	});
+
+	it('pushes a tool-free user a summary of what a connected app changed', async () => {
+		await seedSub(db, 'https://push.example/ep-1', MADRID);
+		await seedShow(db, SHOW, 'Breaking Bad', 'show/1396', 'watching');
+		await seedApiEvent('tracking.added', SHOW);
+		await seedApiEvent('episode.watched', SHOW, { season: 2, episode: 1 });
+		await seedApiEvent('episode.watched', SHOW, { season: 2, episode: 2 });
+		const { sender, calls } = fakeSender();
+
+		const result = await sendNewReleaseDigest(db, {} as Env, NOW, sender);
+		expect(result).toEqual({ dueUsers: 1, sent: 1, pruned: 0 });
+		expect(calls).toHaveLength(1);
+		expect(calls[0].payload).toMatchObject({
+			title: 'Library updated',
+			body: '3 changes synced from a connected app — Breaking Bad — 3 changes'
+		});
+	});
+
+	it('announces each API event once, never re-announcing an earlier window', async () => {
+		await seedSub(db, 'https://push.example/ep-1', MADRID);
+		await seedShow(db, SHOW, 'Breaking Bad', 'show/1396', 'watching');
+		await seedApiEvent('tracking.added', SHOW);
+		const day1 = fakeSender();
+		await sendNewReleaseDigest(db, {} as Env, NOW, day1.sender);
+		expect(day1.calls).toHaveLength(1);
+
+		// Same run again: the marker already covers event 1.
+		const repeat = fakeSender();
+		await sendNewReleaseDigest(db, {} as Env, NOW, repeat.sender);
+		expect(repeat.calls).toHaveLength(0);
+
+		await seedApiEvent('episode.watched', SHOW, { season: 2, episode: 1 });
+		const nextDay = fakeSender();
+		await sendNewReleaseDigest(db, {} as Env, new Date('2026-07-28T07:00:00Z'), nextDay.sender);
+
+		expect(nextDay.calls).toHaveLength(1);
+		expect(nextDay.calls[0].payload.body).toBe(
+			'1 change synced from a connected app — Breaking Bad — 1 episode watched'
+		);
+	});
+
+	it('says nothing about an event the app itself wrote', async () => {
+		await seedSub(db, 'https://push.example/ep-1', MADRID);
+		await seedShow(db, SHOW, 'Breaking Bad', 'show/1396', 'watching');
+		await db.insert(events).values({
+			id: 'evt-app',
+			userId: USER,
+			sequence: 1,
+			type: 'tracking.added',
+			entityId: SHOW,
+			payload: { status: 'watching' },
+			deviceId: 'phone',
+			origin: 'app',
+			clientCreatedAt: NOW.getTime(),
+			serverReceivedAt: NOW
+		});
+		const { sender, calls } = fakeSender();
+
+		await sendNewReleaseDigest(db, {} as Env, NOW, sender);
+		expect(calls).toHaveLength(0);
 	});
 });
