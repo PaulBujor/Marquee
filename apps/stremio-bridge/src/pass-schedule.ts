@@ -6,6 +6,7 @@
  * schedule is table-testable and the object itself only has to store and arm.
  */
 import type { LibraryCommand } from './marquee';
+import type { Conflict } from './reconcile';
 
 /**
  * How far ahead a nudge asks for a pass. Long enough that a burst of Stremio events coalesces into
@@ -68,6 +69,11 @@ export interface PlanSample {
 	puts: { id: string; removed: boolean; watched: string }[];
 	/** The changes Marquee would be told about; the intent itself says what changes. */
 	commands: LibraryCommand[];
+	/**
+	 * The titles the merge refused to decide, and why. The one list that explains a dry run's
+	 * `conflicted` count — the other two only say what it would have written.
+	 */
+	conflicts: Conflict[];
 }
 
 /**
@@ -163,7 +169,15 @@ export function afterRun(
 function planFrom(stored: unknown): PlanSample | null {
 	const value = (stored ?? {}) as Partial<Record<keyof PlanSample, unknown>>;
 
-	return Array.isArray(value.puts) && Array.isArray(value.commands) ? (value as PlanSample) : null;
+	if (!Array.isArray(value.puts) || !Array.isArray(value.commands)) return null;
+
+	// A sample stored before conflicts were recorded keeps its two lists and reports none: the counts
+	// beside it still say how many there were, and dropping the sample would lose what it does explain.
+	return {
+		puts: value.puts as PlanSample['puts'],
+		commands: value.commands as PlanSample['commands'],
+		conflicts: Array.isArray(value.conflicts) ? (value.conflicts as PlanSample['conflicts']) : []
+	};
 }
 
 /** A stored counts object, or null for a record written before there was one. */
