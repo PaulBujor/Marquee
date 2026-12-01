@@ -23,6 +23,7 @@ import {
 import { pair, renderForm, renderResult } from './configure';
 import { nudgeRoom } from './nudge';
 import { type InboundMessage, consume } from './queue';
+import { readRoomStatus } from './room-status';
 
 /** The Durable Object class the binding points at; the runtime instantiates it per handle. */
 export { HandleRoom } from './handle-room';
@@ -86,6 +87,15 @@ export default {
 		// handle and the client refetches it constantly.
 		if (resource === 'manifest.json' && rest.length === 0)
 			return json(manifest(handle), 200, { 'cache-control': 'private, max-age=300' });
+
+		// What the last pass planned or applied. Handle-keyed like the rest of this surface, and never
+		// cached, because it changes on every pass.
+		if (resource === 'status' && rest.length === 0) {
+			if (request.method !== 'GET') return methodNotAllowed('GET, OPTIONS');
+
+			const status = await readRoomStatus(env.HANDLE_ROOM, handle);
+			return json({ status }, status ? 200 : 503, { 'cache-control': 'no-store' });
+		}
 
 		if (resource === 'library' && rest.length > 0)
 			return library(request, env, handle, bridge, url, rest);
