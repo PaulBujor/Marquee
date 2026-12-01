@@ -11,6 +11,14 @@ import type { Intent, TrackingStatus } from './intent';
 
 const REQUEST_TIMEOUT_MS = 10_000;
 
+/**
+ * The host a bound request is addressed to. A service binding routes by binding, not by host, so this
+ * is a placeholder that only has to be a syntactically valid URL. Do not "fix" it back to a public
+ * one: that puts every call back on the edge, where a request with no browser user-agent is answered
+ * 403 by the zone before the Worker's own auth — which answers 401 — ever runs.
+ */
+export const MARQUEE_INTERNAL = 'https://marquee.internal';
+
 /** The receiver's ceilings: an oversized batch, or one item naming too many episodes, is refused. */
 const BATCH_MAX = 500;
 const EPISODES_MAX = 500;
@@ -25,30 +33,44 @@ const PAGES_MAX = 20;
 /** How much of a refusal's `detail` travels: enough to name the item, too little to be a payload. */
 const DETAIL_MAX = 200;
 
+/** How much of a body with no `detail` travels: a block page's first words, and nothing more. */
+const BODY_MAX = 120;
+
 /**
  * A failed call. `status` is the HTTP status, or **0** when there was no answer at all — a network
  * failure or the timeout, the one case a caller must retry without a status to read.
  *
- * The rest classify exactly as `queue.ts` treats the inbound path: 401 and 403 are a dead token or a
- * wrong host, which only pairing again recovers; 429 and 5xx are a wait; 400 is a request the
- * receiver refused, so replaying the same bytes changes nothing.
+ * `ray` and `server` are who answered. A 403 from in front of the Worker rather than from it is the
+ * one failure the status cannot tell apart from a dead token, and those two headers are what
+ * identifies it after the fact; the body's first words travel in the message for the same reason.
+ *
+ * The rest classify exactly as `queue.ts` treats the inbound path: 401 and 403 are a dead token,
+ * which only pairing again recovers; 429 and 5xx are a wait; 400 is a request the receiver refused,
+ * so replaying the same bytes changes nothing.
  */
 export class MarqueeError extends Error {
 	readonly status: number;
+	/** The edge's trace id, when the answer carried one. */
+	readonly ray: string | null;
+	/** The `server` that answered, when it named itself. */
+	readonly server: string | null;
 
-	constructor(status: number, message: string) {
+	constructor(status: number, message: string, response?: Response) {
 		super(message);
 		this.name = 'MarqueeError';
 		this.status = status;
+		this.ray = response?.headers.get('cf-ray') ?? null;
+		this.server = response?.headers.get('server') ?? null;
 	}
 }
 
 export interface MarqueeClient {
-	/** The host the token was minted for — never the Worker's own env, which a re-pair can change. */
-	marqueeUrl: string;
+	/**
+	 * The service binding to the Marquee Worker — not a URL. A bound request never crosses the public
+	 * edge, so nothing standing in front of the Worker can answer it before the Worker does.
+	 */
+	fetcher: Fetcher;
 	token: string;
-	/** Injected so tests never reach the network; defaults to the global `fetch`. */
-	fetchImpl?: typeof fetch;
 }
 
 /**
@@ -92,7 +114,7 @@ export async function listLibrary(client: MarqueeClient): Promise<LibraryEntry[]
 	let status = 0;
 
 	for (let page = 0; page < PAGES_MAX; page += 1) {
-		const url = new URL(`${client.marqueeUrl}/api/v1/library`);
+		const url = new URL(`${MARQUEE_INTERNAL}/api/v1/library`);
 		if (cursor) url.searchParams.set('cursor', cursor);
 
 		const answer = await request(client, { url, method: 'GET' });
@@ -124,7 +146,7 @@ export async function applyCommands(
 
 	for (const batch of chunk(items.flatMap(byEpisodes), BATCH_MAX)) {
 		const answer = await request(client, {
-			url: new URL(`${client.marqueeUrl}/api/v1/library`),
+			url: new URL(`${MARQUEE_INTERNAL}/api/v1/library`),
 			method: 'POST',
 			headers: { 'content-type': 'application/json' },
 			body: JSON.stringify({ items: batch })
@@ -180,11 +202,9 @@ type Call = { url: URL; method: string; headers?: Record<string, string>; body?:
 type Answer = { status: number; body: unknown };
 
 async function request(client: MarqueeClient, call: Call): Promise<Answer> {
-	const fetchImpl = client.fetchImpl ?? fetch;
-
 	let response: Response;
 	try {
-		response = await fetchImpl(call.url, {
+		response = await client.fetcher.fetch(call.url, {
 			method: call.method,
 			body: call.body,
 			// A redirect would carry the bearer wherever it points.
@@ -200,26 +220,63 @@ async function request(client: MarqueeClient, call: Call): Promise<Answer> {
 		);
 	}
 
-	if (!response.ok) throw new MarqueeError(response.status, await refusal(response));
+	if (!response.ok) throw new MarqueeError(response.status, await refusal(response), response);
 
 	const body = await response.json().catch(() => null);
 	// A 200 that is not the envelope must not read as an empty library or a clean batch.
-	if (body === null) throw new MarqueeError(response.status, 'Marquee did not answer with JSON');
+	if (body === null)
+		throw new MarqueeError(
+			response.status,
+			`Marquee did not answer with JSON${trace(response)}`,
+			response
+		);
 	return { status: response.status, body };
 }
 
 /**
- * A refusal, plus the `detail` of the problem+json body the API adds to it — so a 400 from one bad
- * item names what was wrong with it. Best effort and capped: the URL and the headers stay out of it.
+ * `cf-ray` and `server` of an answer, as a parenthetical — the two headers that identify who answered,
+ * and the only thing that tells a request blocked at the edge apart from a token Marquee rejected.
+ */
+export function trace(response: Response): string {
+	const ray = response.headers.get('cf-ray');
+	const server = response.headers.get('server');
+	const seen = [ray && `cf-ray ${ray}`, server && `server ${server}`].filter(Boolean);
+
+	return seen.length > 0 ? ` (${seen.join(', ')})` : '';
+}
+
+/**
+ * A refusal as one line: the status, who answered it, and the body's own words — the `detail` of the
+ * problem+json the API adds to a 400, or else the start of the body itself. Best effort and capped:
+ * the request URL and the credentials stay out of it.
  */
 async function refusal(response: Response): Promise<string> {
-	const summary = `Marquee answered ${response.status}`;
-	const detail = await response
-		.json()
-		.then((body: unknown) => (body as { detail?: unknown } | null)?.detail)
-		.catch(() => null);
+	const words = await refusalWords(response);
+	return `Marquee answered ${response.status}${trace(response)}${words ? `: ${words}` : ''}`;
+}
 
-	return typeof detail === 'string' && detail !== ''
-		? `${summary}: ${detail.slice(0, DETAIL_MAX)}`
-		: summary;
+/**
+ * The body's own words. A refusal with no `detail` is usually not ours at all — a block page is
+ * HTML, and its first words are the only diagnosis there is.
+ */
+async function refusalWords(response: Response): Promise<string | null> {
+	const body = await response.text().catch(() => '');
+	const detail = detailOf(body);
+	if (detail) return detail.slice(0, DETAIL_MAX);
+
+	const excerpt = body.replace(/\s+/g, ' ').trim();
+	return excerpt === '' ? null : excerpt.slice(0, BODY_MAX);
+}
+
+/** The `detail` of a problem+json body, when it is one. */
+function detailOf(body: string): string | null {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(body);
+	} catch {
+		return null;
+	}
+
+	const detail = (parsed as { detail?: unknown } | null)?.detail;
+	return typeof detail === 'string' && detail !== '' ? detail : null;
 }

@@ -22,6 +22,9 @@ export interface BridgeRecord {
 	 * The Marquee this pairing was minted against, captured at pairing time rather than read from
 	 * the Worker's env on every request: otherwise changing `MARQUEE_API_URL` would silently
 	 * repoint every existing bridge at a host its token was never issued for.
+	 *
+	 * Provenance, not routing: every call goes through the `MARQUEE` service binding now, so this is
+	 * the record of which instance the token belongs to — never the address a request is sent to.
 	 */
 	marqueeUrl: string;
 	/** ISO timestamp of pairing. */

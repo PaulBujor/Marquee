@@ -6,11 +6,15 @@
  * password ever reaches this Worker: the `authKey` is what Stremio itself authorises with.
  */
 import type { BridgeRecord } from './bridges';
+import { MARQUEE_INTERNAL } from './marquee';
 import { StremioError, datastoreMeta } from './stremio';
 
 /** The services a pairing is checked against. Passed in, so this module never reads `env`. */
 export interface PairingContext {
-	marqueeApi: string;
+	/** The binding every call to Marquee goes through — the same transport a pass uses. */
+	marquee: Fetcher;
+	/** Provenance only: the Marquee this token was minted against, recorded with the pairing. */
+	marqueeUrl: string;
 	stremioApi: string;
 }
 
@@ -27,7 +31,7 @@ export type PairingResult =
 	| { ok: false; field: PairingInputKey; message: string };
 
 export async function pair(context: PairingContext, input: PairingInput): Promise<PairingResult> {
-	const marqueeError = await checkMarquee(context.marqueeApi, input.marqueeToken);
+	const marqueeError = await checkMarquee(context.marquee, input.marqueeToken);
 	if (marqueeError) return { ok: false, field: 'marqueeToken', message: marqueeError };
 
 	const stremioError = await checkStremio(context.stremioApi, input.stremioAuthKey);
@@ -38,7 +42,7 @@ export async function pair(context: PairingContext, input: PairingInput): Promis
 		record: {
 			marqueeToken: input.marqueeToken,
 			stremioAuthKey: input.stremioAuthKey,
-			marqueeUrl: context.marqueeApi,
+			marqueeUrl: context.marqueeUrl,
 			createdAt: new Date().toISOString()
 		}
 	};
@@ -46,12 +50,13 @@ export async function pair(context: PairingContext, input: PairingInput): Promis
 
 /**
  * One paged read proves the token, and doubles as a contract check: a 200 from something that is
- * not Marquee's read model — a moved host, a captive portal, a proxy — must not read as valid.
+ * not Marquee's read model — the wrong Worker behind the binding, a proxy — must not read as valid.
+ * It goes through the binding so a pass can never fail where this succeeded.
  */
-async function checkMarquee(api: string, token: string): Promise<string | null> {
+async function checkMarquee(marquee: Fetcher, token: string): Promise<string | null> {
 	let response: Response;
 	try {
-		response = await fetch(`${api}/api/v1/library?limit=1`, {
+		response = await marquee.fetch(`${MARQUEE_INTERNAL}/api/v1/library?limit=1`, {
 			headers: { authorization: `Bearer ${token}` }
 		});
 	} catch {

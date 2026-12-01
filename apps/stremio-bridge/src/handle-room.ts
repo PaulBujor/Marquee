@@ -135,7 +135,7 @@ export class HandleRoom extends DurableObject<Env> {
 				orderings: orderingStore(this.ctx.storage),
 				stremio: { stremioApi: this.env.STREMIO_API_URL, authKey: bridge.stremioAuthKey },
 				cinemeta: { cinemetaApi: CINEMETA_API_URL },
-				marquee: { marqueeUrl: bridge.marqueeUrl, token: bridge.marqueeToken },
+				marquee: { fetcher: this.env.MARQUEE, token: bridge.marqueeToken },
 				dryRun: this.env.DRY_RUN === '1'
 			});
 

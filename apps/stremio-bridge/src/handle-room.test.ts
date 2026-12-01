@@ -52,7 +52,10 @@ const record: BridgeRecord = {
 	createdAt: '2024-01-01T00:00:00.000Z'
 };
 
-/** The three upstreams the pass calls, routed by URL — the room reaches them through `fetch`. */
+/**
+ * The three upstreams the pass calls, routed by URL: Marquee through its binding, Stremio and
+ * Cinemeta through `fetch`. Both come from here, so a call cannot slip out whichever way it goes.
+ */
 function upstreams(options: { onCall?: (call: number) => Promise<void> | void } = {}) {
 	const account = stremioAccountApi({
 		authKey: record.stremioAuthKey,
@@ -85,8 +88,15 @@ function upstreams(options: { onCall?: (call: number) => Promise<void> | void } 
 			: Response.json({ entries: [], nextCursor: null });
 	};
 
-	return fetchImpl;
+	return { fetch: fetchImpl, marquee: { fetch: fetchImpl } as unknown as Fetcher };
 }
+
+/** A binding nothing should reach: a pass that calls it without being wired fails, rather than hangs. */
+const unbound = {
+	fetch: async () => {
+		throw new Error('Marquee binding reached');
+	}
+} as unknown as Fetcher;
 
 /** A room over in-memory storage, paired or not. */
 function room(
@@ -94,6 +104,7 @@ function room(
 		bridge?: BridgeRecord | null;
 		storage?: ReturnType<typeof fakeStorage>;
 		dryRun?: string;
+		marquee?: Fetcher;
 	} = {}
 ) {
 	const fake = options.storage ?? fakeStorage();
@@ -102,6 +113,7 @@ function room(
 	const env = {
 		BRIDGES: memoryKv(bridge ? { [`handle:${HANDLE}`]: JSON.stringify(bridge) } : {}),
 		STREMIO_API_URL: API,
+		MARQUEE: options.marquee ?? unbound,
 		MARQUEE_API_URL: MARQUEE,
 		DRY_RUN: options.dryRun
 	} as unknown as Env;
@@ -122,8 +134,9 @@ describe('the alarm', () => {
 	it('is armed before the pass touches the network', async () => {
 		const startedAt = Date.now();
 		const seen: (number | null)[] = [];
-		const { room: handle, armed } = room();
-		vi.stubGlobal('fetch', upstreams({ onCall: () => void seen.push(armed()) }));
+		const upstream = upstreams({ onCall: () => void seen.push(armed()) });
+		const { room: handle, armed } = room({ marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
 
 		await handle.alarm();
 
@@ -134,8 +147,9 @@ describe('the alarm', () => {
 
 describe('the re-arm', () => {
 	it('schedules the daily floor after a successful pass', async () => {
-		const { room: handle, armed } = room();
-		vi.stubGlobal('fetch', upstreams());
+		const upstream = upstreams();
+		const { room: handle, armed } = room({ marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
 
 		await handle.alarm();
 
@@ -145,15 +159,13 @@ describe('the re-arm', () => {
 	// A nudge that lands during a pass is the echo of the very change that prompted it; pushing it
 	// out to the daily floor would leave that change waiting a day.
 	it('keeps a nudge that arrived while the pass was running', async () => {
-		const { room: handle, armed, values } = room();
-		vi.stubGlobal(
-			'fetch',
-			upstreams({
-				onCall: async (call) => {
-					if (call === 1) await handle.nudge();
-				}
-			})
-		);
+		const upstream = upstreams({
+			onCall: async (call) => {
+				if (call === 1) await handle.nudge();
+			}
+		});
+		const { room: handle, armed, values } = room({ marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
 
 		await handle.alarm();
 
@@ -177,15 +189,20 @@ describe('what a pass records', () => {
 	// A rejected token never heals by being retried, so the room keeps re-arming but does no work —
 	// and that is not something to report as a healthy pass.
 	it('does not reconcile a handle whose token Marquee already rejected', async () => {
-		const fetch = vi.fn(upstreams());
+		const upstream = upstreams();
+		const fetch = vi.fn(upstream.fetch);
+		const marquee = vi.fn(upstream.marquee.fetch);
 		const { room: handle } = room({
-			bridge: { ...record, authFailedAt: '2024-02-01T00:00:00.000Z' }
+			bridge: { ...record, authFailedAt: '2024-02-01T00:00:00.000Z' },
+			marquee: { fetch: marquee } as unknown as Fetcher
 		});
 		vi.stubGlobal('fetch', fetch);
 
 		await handle.alarm();
 
+		// Neither side is read: a rejected token is not a pass that failed again.
 		expect(fetch).not.toHaveBeenCalled();
+		expect(marquee).not.toHaveBeenCalled();
 	});
 
 	it('survives a Stremio refusal, records it, and backs off', async () => {
@@ -205,19 +222,19 @@ describe('a dry run', () => {
 		const calls: { url: string; method: string }[] = [];
 		const inner = upstreams();
 
-		const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+		const recorded = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
 			const url = input instanceof Request ? input.url : String(input);
 			calls.push({ url, method: init?.method ?? 'GET' });
-			return inner(input, init);
+			return inner.fetch(input, init);
 		};
 
-		return { calls, fetchImpl };
+		return { calls, fetch: recorded, marquee: { fetch: recorded } as unknown as Fetcher };
 	}
 
 	it('reads, writes neither side, and records no agreement', async () => {
-		const { calls, fetchImpl } = recording();
-		const { room: handle, values } = room({ dryRun: '1' });
-		vi.stubGlobal('fetch', fetchImpl);
+		const { calls, fetch, marquee } = recording();
+		const { room: handle, values } = room({ dryRun: '1', marquee });
+		vi.stubGlobal('fetch', fetch);
 
 		await handle.alarm();
 
@@ -231,8 +248,9 @@ describe('a dry run', () => {
 	});
 
 	it('records the plan it would have applied', async () => {
-		const { room: handle, values } = room({ dryRun: '1' });
-		vi.stubGlobal('fetch', upstreams());
+		const upstream = upstreams();
+		const { room: handle, values } = room({ dryRun: '1', marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
 
 		await handle.alarm();
 
@@ -255,8 +273,9 @@ describe('a dry run', () => {
 	});
 
 	it('re-arms on the daily floor, and shows the plan through the status route', async () => {
-		const { room: handle, armed } = room({ dryRun: '1' });
-		vi.stubGlobal('fetch', upstreams());
+		const upstream = upstreams();
+		const { room: handle, armed } = room({ dryRun: '1', marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
 
 		await handle.alarm();
 
@@ -268,9 +287,9 @@ describe('a dry run', () => {
 
 	// Only `'1'` arms the switch: an unset var or an explicit `'0'` is a pass that writes.
 	it.each([[undefined], ['0']])('applies when DRY_RUN is %o', async (dryRun) => {
-		const { calls, fetchImpl } = recording();
-		const { room: handle, values } = room({ dryRun });
-		vi.stubGlobal('fetch', fetchImpl);
+		const { calls, fetch, marquee } = recording();
+		const { room: handle, values } = room({ dryRun, marquee });
+		vi.stubGlobal('fetch', fetch);
 
 		await handle.alarm();
 

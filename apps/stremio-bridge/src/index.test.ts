@@ -1,6 +1,7 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { newHandle, readBridge, shortHandle, writeBridge, type BridgeRecord } from './bridges';
 import worker from './index';
+import { fakeFetcher } from './testing/fetcher';
 import { memoryKv } from './testing/kv';
 import { fakeRooms } from './testing/do';
 import { fakeQueue, inboundBatch, inboundMessage } from './testing/queue';
@@ -22,6 +23,12 @@ const record = (overrides: Partial<BridgeRecord> = {}): BridgeRecord => ({
 	...overrides
 });
 
+/**
+ * Marquee's binding, one per file: an env is built before a test says what Marquee answers, and
+ * `stubServices` re-points the double. Stremio stays on the public `fetch`.
+ */
+const marquee = fakeFetcher();
+
 const env = (
 	BRIDGES = memoryKv(),
 	INBOUND = fakeQueue().binding,
@@ -30,6 +37,7 @@ const env = (
 	BRIDGES,
 	INBOUND,
 	HANDLE_ROOM: ROOMS,
+	MARQUEE: marquee.fetcher,
 	MARQUEE_API_URL: MARQUEE,
 	STREMIO_API_URL: STREMIO
 });
@@ -57,27 +65,24 @@ async function paired(): Promise<{
 }
 
 /**
- * Routes the two services the bridge calls — Marquee's read model and Stremio's account API —
- * and throws on anything else, so a new outbound call can never pass unnoticed.
+ * Routes the two services the bridge calls — Marquee's read model through its binding, Stremio's
+ * account API through `fetch` — and throws on anything else, so a new outbound call to the public
+ * network can never pass unnoticed.
  */
 function stubServices(options: { token?: string; authKey?: string } = {}) {
 	const account = stremioAccountApi({ authKey: options.authKey ?? AUTH_KEY });
 
+	marquee.answers((_url, init) => {
+		const auth = new Headers(init?.headers).get('authorization');
+		// The shape matters: a 200 that is not this envelope must not read as a valid token.
+		return auth === `Bearer ${options.token ?? TOKEN}`
+			? Response.json({ entries: [], nextCursor: null })
+			: Response.json({ title: 'Unauthorized' }, { status: 401 });
+	});
+
 	const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
 		const url = String(input instanceof Request ? input.url : input);
-		// Compare the origin exactly rather than as a prefix: a stub that accepted
-		// `https://marquee.paulbujor.net.evil` would hide a real misroute.
-		const { origin } = new URL(url);
-
-		if (origin === MARQUEE) {
-			const auth = new Headers(init?.headers).get('authorization');
-			// The shape matters: a 200 that is not this envelope must not read as a valid token.
-			return auth === `Bearer ${options.token ?? TOKEN}`
-				? Response.json({ entries: [], nextCursor: null })
-				: Response.json({ title: 'Unauthorized' }, { status: 401 });
-		}
-
-		if (origin === STREMIO_ORIGIN) return account.fetch(url, init);
+		if (new URL(url).origin === STREMIO_ORIGIN) return account.fetch(url, init);
 
 		throw new Error(`unexpected fetch: ${url}`);
 	});
@@ -85,6 +90,11 @@ function stubServices(options: { token?: string; authKey?: string } = {}) {
 	vi.stubGlobal('fetch', fetch);
 	return { account, fetch };
 }
+
+beforeEach(() => {
+	marquee.calls.length = 0;
+	marquee.answers(() => Response.json({ entries: [], nextCursor: null }));
+});
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -235,10 +245,13 @@ describe('pairing', () => {
 			marqueeUrl: MARQUEE
 		});
 
-		// One read of Marquee's library and one Stremio metadata call, nothing more.
-		expect(fetch).toHaveBeenCalledTimes(2);
-		expect(fetch.mock.calls[0][0]).toBe(`${MARQUEE}/api/v1/library?limit=1`);
-		expect(fetch.mock.calls[1][0]).toBe(`${STREMIO}/datastoreMeta`);
+		// One read of Marquee's library — through the binding, so nothing in front of the Worker can
+		// answer it — and one Stremio metadata call on the public network.
+		expect(marquee.calls.map(({ url }) => url)).toEqual([
+			'https://marquee.internal/api/v1/library?limit=1'
+		]);
+		expect(fetch).toHaveBeenCalledTimes(1);
+		expect(fetch.mock.calls[0][0]).toBe(`${STREMIO}/datastoreMeta`);
 
 		// The body is a contract: the double would answer any collection name, so a typo here
 		// would pass every other test and break every real pairing.
@@ -295,7 +308,8 @@ describe('pairing', () => {
 		expect(await readBridge(bindings.BRIDGES, handle)).toBeNull();
 
 		// A bad token is answered before Stremio is called at all.
-		expect(fetch).toHaveBeenCalledTimes(1);
+		expect(fetch).not.toHaveBeenCalled();
+		expect(marquee.calls).toHaveLength(1);
 	});
 
 	it('refuses a 200 that is not Marquee\u2019s read model', async () => {
@@ -350,6 +364,7 @@ describe('pairing', () => {
 		expect(await noKey.text()).toContain('Stremio auth key is required');
 
 		expect(fetch).not.toHaveBeenCalled();
+		expect(marquee.calls).toHaveLength(0);
 	});
 
 	// A handle is a capability to use a bridge, not to take it over: learning the URL must not
@@ -400,7 +415,7 @@ describe('pairing', () => {
 		expect(res.status).toBe(200);
 		expect(await readBridge(bindings.BRIDGES, handle)).toEqual(record());
 		// The key it keeps is still one Stremio has to accept before anything is written.
-		expect(fetch.mock.calls[1][0]).toBe(`${STREMIO}/datastoreMeta`);
+		expect(fetch.mock.calls[0][0]).toBe(`${STREMIO}/datastoreMeta`);
 	});
 
 	// The rejected-token state is useless if the page does not show it, which is the only place a
@@ -436,21 +451,10 @@ describe('pairing', () => {
 		expect(html).toContain('addon URL');
 	});
 
-	// A paired bridge is re-validated against the Marquee it was paired with, not against whatever
-	// the Worker's env says today.
-	it('validates a re-pair against the paired Marquee', async () => {
-		const calls: string[] = [];
-		vi.stubGlobal(
-			'fetch',
-			vi.fn(async (url: string) => {
-				calls.push(url);
-				// origin, not a prefix: `https://marquee.example.evil` would pass a startsWith.
-				return new URL(url).origin === 'https://marquee.example'
-					? Response.json({ entries: [], nextCursor: null })
-					: Response.json({ result: { changed: false } });
-			})
-		);
-
+	// The record's own url is provenance: a re-pair validates through the binding whatever host the
+	// pairing was minted against, so pairing and a pass can never fail differently.
+	it('validates a re-pair through the binding, not the record’s url', async () => {
+		stubServices();
 		const bindings = env();
 		const handle = newHandle();
 		await writeBridge(bindings.BRIDGES, handle, {
@@ -464,7 +468,9 @@ describe('pairing', () => {
 			bindings
 		);
 
-		expect(calls[0]).toBe('https://marquee.example/api/v1/library?limit=1');
+		expect(marquee.calls.map(({ url }) => url)).toEqual([
+			'https://marquee.internal/api/v1/library?limit=1'
+		]);
 	});
 
 	it('disconnects only for the holder of the token, and forgets the credentials', async () => {

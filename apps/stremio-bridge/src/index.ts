@@ -171,8 +171,10 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 
 	const result = await pair(
 		{
+			// The transport is the binding; the URL is only what the pairing records as its provenance.
+			marquee: env.MARQUEE,
 			// A paired bridge stays bound to the Marquee its token was minted for.
-			marqueeApi: existing?.marqueeUrl ?? env.MARQUEE_API_URL,
+			marqueeUrl: existing?.marqueeUrl ?? env.MARQUEE_API_URL,
 			stremioApi: env.STREMIO_API_URL
 		},
 		{ marqueeToken, stremioAuthKey }

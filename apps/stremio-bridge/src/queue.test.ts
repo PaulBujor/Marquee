@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { newHandle, readBridge, writeBridge, type BridgeRecord } from './bridges';
 import { MAX_DELIVERY_ATTEMPTS, consume, deliver } from './queue';
 import { fakeRooms } from './testing/do';
+import { fakeFetcher } from './testing/fetcher';
 import { memoryKv } from './testing/kv';
 import {
 	PAIRED_AT,
@@ -26,10 +27,17 @@ const record = (overrides: Partial<BridgeRecord> = {}): BridgeRecord => ({
 	...overrides
 });
 
+/**
+ * The binding every delivery goes through. One per file rather than one per test, because a test's
+ * env is built before it says what Marquee answers — `marqueeAnswers` re-points the double.
+ */
+const marquee = fakeFetcher();
+
 const env = (BRIDGES = memoryKv(), ROOMS = fakeRooms().binding): Env => ({
 	BRIDGES,
 	INBOUND: fakeQueue().binding,
 	HANDLE_ROOM: ROOMS,
+	MARQUEE: marquee.fetcher,
 	MARQUEE_API_URL: MARQUEE,
 	STREMIO_API_URL: STREMIO
 });
@@ -48,17 +56,10 @@ interface Call {
 
 /** Marquee answers `body` at `status`, recording every call so the request is assertable. */
 function marqueeAnswers(status = 200, body: unknown = { applied: 1, unchanged: 0, failed: [] }) {
-	const calls: Call[] = [];
+	marquee.calls.length = 0;
+	marquee.answers(() => Response.json(body, { status }));
 
-	vi.stubGlobal(
-		'fetch',
-		vi.fn(async (url: string, init?: RequestInit) => {
-			calls.push({ url, init });
-			return Response.json(body, { status });
-		})
-	);
-
-	return calls;
+	return marquee.calls;
 }
 
 const items = (call: Call) => JSON.parse(String(call.init?.body)).items;
@@ -74,7 +75,7 @@ afterEach(() => {
 });
 
 describe('deliver', () => {
-	it("posts the intent with the record's own credentials and url", async () => {
+	it("posts the intent through the binding, with the record's own credentials", async () => {
 		const calls = marqueeAnswers();
 		const { handle, bindings } = await paired();
 
@@ -93,8 +94,9 @@ describe('deliver', () => {
 		expect(calls).toHaveLength(1);
 
 		const [call] = calls;
-		// The record's url, not `env.MARQUEE_API_URL` — the two are different on purpose here.
-		expect(call.url).toBe(`${PAIRED_URL}/api/v1/library`);
+		// The binding, not the record's url: `marqueeUrl` is provenance now, and routing by it would
+		// put the request back on the public edge.
+		expect(call.url).toBe('https://marquee.internal/api/v1/library');
 		expect(call.init?.method).toBe('POST');
 		// A redirect would carry the bearer wherever it pointed.
 		expect(call.init?.redirect).toBe('manual');
@@ -285,12 +287,9 @@ describe('deliver', () => {
 	});
 
 	it('retries a network failure', async () => {
-		vi.stubGlobal(
-			'fetch',
-			vi.fn(async () => {
-				throw new TypeError('network');
-			})
-		);
+		marquee.answers(() => {
+			throw new TypeError('network');
+		});
 		const { handle, bindings } = await paired();
 
 		expect(await deliver(bindings, inboundBody({ handle }))).toBe('retry');
@@ -316,10 +315,7 @@ describe('deliver', () => {
 	});
 
 	it('treats a body it cannot read as a success, not as a failure to repeat', async () => {
-		vi.stubGlobal(
-			'fetch',
-			vi.fn(async () => new Response('not json', { status: 200 }))
-		);
+		marquee.answers(() => new Response('not json', { status: 200 }));
 		const { handle, bindings } = await paired();
 
 		expect(await deliver(bindings, inboundBody({ handle }))).toBe('ack');
@@ -328,16 +324,14 @@ describe('deliver', () => {
 	// The chunks are independent, so a refusal of one must not discard the rest — and the count
 	// has to say so, or a partial mark looks exactly like a complete one.
 	it('applies the chunks that succeed when one is refused', async () => {
-		const calls: Call[] = [];
-		vi.stubGlobal(
-			'fetch',
-			vi.fn(async (url: string, init?: RequestInit) => {
-				calls.push({ url, init });
-				return calls.length === 2
-					? Response.json({ applied: 0, unchanged: 0, failed: [{ code: 'unresolved' }] })
-					: Response.json({ applied: 1, unchanged: 0, failed: [] });
-			})
+		marquee.calls.length = 0;
+		marquee.answers(() =>
+			// The second chunk is the refused one.
+			marquee.calls.filter(({ init }) => init?.method === 'POST').length > 1
+				? Response.json({ applied: 0, unchanged: 0, failed: [{ code: 'unresolved' }] })
+				: Response.json({ applied: 1, unchanged: 0, failed: [] })
 		);
+		const calls = marquee.calls;
 		const { handle, bindings } = await paired();
 		const videoIds = Array.from({ length: 600 }, (_, index) => `tt1:1:${index + 1}`);
 
