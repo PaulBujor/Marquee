@@ -15,6 +15,7 @@ import {
 	shortHandle
 } from './bridges';
 import { type EpisodeIntent, type Intent, toIntent } from './intent';
+import { MARQUEE_INTERNAL, trace } from './marquee';
 import { nudgeRoom } from './nudge';
 
 /** One parsed Stremio action, on its way to Marquee. */
@@ -96,7 +97,7 @@ export async function deliver(env: Env, body: InboundMessage | null | undefined)
 	let applied = 0;
 	let refused = 0;
 	for (const part of chunk(intent)) {
-		const delivery = await post(bridge, body, part);
+		const delivery = await post(env, bridge, body, part);
 
 		if (delivery === 'retry') return 'retry';
 		if (delivery === 'unauthenticated') {
@@ -144,10 +145,15 @@ function chunk(intent: Intent): Intent[] {
 	return parts;
 }
 
-async function post(bridge: BridgeRecord, body: InboundMessage, intent: Intent): Promise<Delivery> {
+async function post(
+	env: Env,
+	bridge: BridgeRecord,
+	body: InboundMessage,
+	intent: Intent
+): Promise<Delivery> {
 	let response: Response;
 	try {
-		response = await fetch(`${bridge.marqueeUrl}/api/v1/library`, {
+		response = await env.MARQUEE.fetch(`${MARQUEE_INTERNAL}/api/v1/library`, {
 			method: 'POST',
 			// A redirect would carry the bearer wherever it points, and a hung upstream would stall
 			// the whole batch until the platform kills it and redelivers every sibling.
@@ -168,14 +174,20 @@ async function post(bridge: BridgeRecord, body: InboundMessage, intent: Intent):
 		return 'retry';
 	}
 
-	// Neither a revoked token nor a wrong host heals by itself: the user has to pair again.
-	if (response.status === 401 || response.status === 403) return 'unauthenticated';
+	// A revoked token does not heal by itself: the user has to pair again. The trace says who
+	// answered, which is the only way to tell a blocked request from a dead token after the fact.
+	if (response.status === 401 || response.status === 403) {
+		console.error(
+			`[queue] ${shortHandle(body.handle)} ${body.id} Marquee answered ${response.status}${trace(response)}`
+		);
+		return 'unauthenticated';
+	}
 	if (response.status === 429 || response.status >= 500) return 'retry';
 
 	const result = (await response.json().catch(() => null)) as BatchResult | null;
 	if (!response.ok) {
 		console.error(
-			`[queue] ${shortHandle(body.handle)} ${body.id} Marquee answered ${response.status}`
+			`[queue] ${shortHandle(body.handle)} ${body.id} Marquee answered ${response.status}${trace(response)}`
 		);
 		return 'permanent';
 	}

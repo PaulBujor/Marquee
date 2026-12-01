@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { listLibrary, MarqueeError } from './marquee';
 import { afterRun, redactError, statusFrom } from './pass-schedule';
 
 const counts = { applied: 0, conflicted: 0, skipped: 0 };
@@ -25,6 +26,27 @@ describe('redactError', () => {
 
 	it('keeps null as null — no error is not an empty error', () => {
 		expect(redactError(null)).toBeNull();
+	});
+
+	// The status route is where a refusal's diagnostics end up, so the trace id has to survive
+	// redaction while the URL and the credential in the same line do not.
+	it('keeps a cf-ray while redacting the url and the bearer of one message', async () => {
+		const fetcher = {
+			fetch: async () =>
+				new Response(
+					'blocked while fetching https://marquee.internal/api/v1/library for Bearer mqr_secret_value',
+					{ status: 403, headers: { 'cf-ray': '9ae3b0f2dae1e3a1-CDG' } }
+				)
+		} as unknown as Fetcher;
+
+		const error = (await listLibrary({ fetcher, token: 'mqr_secret_value' }).catch(
+			(thrown: unknown) => thrown
+		)) as MarqueeError;
+		const redacted = redactError(error.message);
+
+		expect(redacted).toContain('cf-ray 9ae3b0f2dae1e3a1-CDG');
+		expect(redacted).not.toContain('marquee.internal');
+		expect(redacted).not.toContain('mqr_secret_value');
 	});
 });
 

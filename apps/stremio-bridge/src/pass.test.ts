@@ -25,7 +25,6 @@ const bitfield = watchedBitfield(KEYS);
 
 const API = 'https://api.strem.io/api';
 const CATALOGUE = 'https://v3-cinemeta.strem.io';
-const MARQUEE = 'https://marquee.paulbujor.net';
 const AUTH_KEY = 'marquee-test-auth-key';
 
 const keysFor = (id: string): string[] => (id === SERIES ? KEYS : OTHER_KEYS);
@@ -56,19 +55,21 @@ const entry = (overrides: Partial<LibraryEntry> = {}): LibraryEntry => ({
 function marqueeApi(options: { entries?: LibraryEntry[]; status?: number } = {}) {
 	const requests: { method: string; body: unknown }[] = [];
 
-	const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-		const method = init?.method ?? 'GET';
-		requests.push({ method, body: init?.body ? JSON.parse(String(init.body)) : null });
+	const fetcher = {
+		fetch: async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+			const method = init?.method ?? 'GET';
+			requests.push({ method, body: init?.body ? JSON.parse(String(init.body)) : null });
 
-		if (options.status !== undefined)
-			return Response.json({ title: 'Unauthorized' }, { status: options.status });
-		if (method === 'GET')
-			return Response.json({ entries: options.entries ?? [], nextCursor: null });
+			if (options.status !== undefined)
+				return Response.json({ title: 'Unauthorized' }, { status: options.status });
+			if (method === 'GET')
+				return Response.json({ entries: options.entries ?? [], nextCursor: null });
 
-		return Response.json({ applied: 1, unchanged: 0, failed: [] });
-	};
+			return Response.json({ applied: 1, unchanged: 0, failed: [] });
+		}
+	} as unknown as Fetcher;
 
-	return { fetchImpl: fetchImpl as typeof fetch, requests };
+	return { fetcher, requests };
 }
 
 function memoryOrderings(initial: Record<string, string[]> = {}) {
@@ -112,7 +113,7 @@ function run(options: PassOptions = {}) {
 		orderings: store,
 		stremio: { stremioApi: API, authKey: AUTH_KEY, fetchImpl: account.fetch },
 		cinemeta: { cinemetaApi: CATALOGUE, fetchImpl: catalogue.fetch },
-		marquee: { marqueeUrl: MARQUEE, token: 'mqr_test', fetchImpl: marquee.fetchImpl },
+		marquee: { fetcher: marquee.fetcher, token: 'mqr_test' },
 		dryRun: options.dryRun
 	});
 
@@ -392,7 +393,7 @@ describe('failures', () => {
 	// Stremio answers application errors with 200, so the envelope is what carries the failure —
 	// and a half-read library must fail the pass, not reconcile against it.
 	it('throws a Stremio refusal instead of merging what it did manage to read', async () => {
-		const { fetchImpl } = marqueeApi();
+		const { fetcher } = marqueeApi();
 		const pass = reconcilePass({
 			snapshot: {},
 			orderings: memoryOrderings().store,
@@ -402,7 +403,7 @@ describe('failures', () => {
 				fetchImpl: stremioAccountApi().fetch
 			},
 			cinemeta: { cinemetaApi: CATALOGUE },
-			marquee: { marqueeUrl: MARQUEE, token: 'mqr_test', fetchImpl }
+			marquee: { fetcher, token: 'mqr_test' }
 		});
 
 		await expect(pass).rejects.toMatchObject({ name: 'StremioError', code: 5992 });

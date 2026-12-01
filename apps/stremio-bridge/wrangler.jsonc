@@ -22,6 +22,15 @@
 			"id": "7631d1a93e8e42e69bd32f2a4eeb55c3"
 		}
 	],
+	// Marquee is called through a service binding, never its public URL. A bound request does not
+	// cross the zone, so nothing in front of the Worker can answer it first — a public call carrying
+	// no browser user-agent was answered 403 by bot protection, while our own auth answers 401.
+	"services": [
+		{
+			"binding": "MARQUEE",
+			"service": "marquee"
+		}
+	],
 	// One room per handle (`idFromName(handle)`): the alarm is the reconcile's trigger, debounced
 	// per user, which a Queue cannot express. SQLite-backed classes only — the account is on the
 	// Workers Free plan, where the deprecated KeyValue backend is not available at all.
@@ -73,6 +82,13 @@
 				{
 					"binding": "BRIDGES",
 					"id": "c54b91bb5da741aaa97ba9e8e4260efc"
+				}
+			],
+			// The same production Marquee as the vars below, for the reason they give.
+			"services": [
+				{
+					"binding": "MARQUEE",
+					"service": "marquee"
 				}
 			],
 			"vars": {
