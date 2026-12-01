@@ -7,9 +7,9 @@
  * a `datastorePut` **replaces** the record it writes: a plan carrying only the changed fields would
  * delete every field it left out, so a put is always the item as it was read.
  */
-import watchedBitfield from 'stremio-watched-bitfield';
 import { isImdbId, type MediaType } from './addon';
 import type { LibraryCommand } from './marquee';
+import { decode, encode, headerOf } from './watched-field';
 
 /**
  * Marquee's state for one title, in Stremio's vocabulary — a projection, never the API's wire shape.
@@ -296,15 +296,13 @@ type WatchedRead = { watched: string[] } | { unreadable: 'stale-ordering' | 'unr
 /**
  * The watched set a serialized bitfield names, or why it cannot be read against `keys`.
  *
- * The format is `{lastVideoId}:{length}:{buffer}` — a universe, its size and the bits over it. The
- * library only trusts a field written over a universe it can line up with ours: it computes
- * `offset = (length - 1) - keys.indexOf(lastVideoId)` and, when that is negative — videos prepended
- * to the front, which its own source calls "not allowed" — **answers a blank buffer instead of
- * raising**. Read as-is that is a well-formed "nothing watched", and the pass after it writes the
- * blank set back over the user's history. So both ends have to agree before anything is read: the
- * last video has to be known and sit no further along our ordering than its own length allows, and
- * the field must not name a longer universe than we have — reading that one would drop bits we
- * cannot see.
+ * The format is `{lastVideoId}:{length}:{buffer}` — a universe, its size and the bits over it. A field
+ * is only readable against an ordering it can line up with: its last video has to be known and sit no
+ * further along ours than its own length allows, and it must not name a longer universe than we have —
+ * reading that one would drop bits we cannot see. A field whose ordering gained a video at the front is
+ * the case to be careful of: `decode` refuses it rather than answering the blank set the library this
+ * replaces used to, which read as a well-formed "nothing watched" and was written back over the
+ * user's history on the next pass.
  */
 function readWatched(serialized: string | undefined, keys: string[]): WatchedRead {
 	const unreadable = { unreadable: 'unreadable-field' } as const;
@@ -314,42 +312,19 @@ function readWatched(serialized: string | undefined, keys: string[]): WatchedRea
 	// Absent, or not a string: a body that is not the shape this module reads, never a crash.
 	if (typeof serialized !== 'string') return unreadable;
 
-	const parts = serialized.split(':');
-	if (parts.length < 3) return unreadable;
-
-	const length = Number(parts[parts.length - 2]);
-	if (!Number.isInteger(length)) return unreadable;
+	const header = headerOf(serialized);
+	if (!header) return unreadable;
 
 	// A field over a longer catalogue than we have is the one thing a fresh look-up fixes: ours was
 	// read before the show gained episodes.
-	if (length > keys.length) return { unreadable: 'stale-ordering' };
+	if (header.length > keys.length) return { unreadable: 'stale-ordering' };
 
 	// The video the field ends at names where its universe stopped; if ours does not hold it, our
 	// ordering is the one that moved on, so it is refetched rather than guessed at.
-	const lastIndex = keys.indexOf(parts.slice(0, -2).join(':'));
-	if (lastIndex < 0) return { unreadable: 'stale-ordering' };
+	if (keys.indexOf(header.lastId) < 0) return { unreadable: 'stale-ordering' };
 
-	// The library's own offset arithmetic. Negative is the case it answers blank: the video sits
-	// further along our ordering than its length allows, so the bits would land on the wrong videos.
-	if (lastIndex > length - 1) return unreadable;
-
-	try {
-		const field = watchedBitfield.constructAndResize(serialized, keys);
-		return { watched: keys.filter((key) => field.getVideo(key)) };
-	} catch {
-		return unreadable;
-	}
-}
-
-/** Serializes a watched set against the catalogue ordering, which is what gives the bits meaning. */
-function encode(keys: string[], watched: string[]): string {
-	const set = new Set(watched);
-	return watchedBitfield
-		.constructFromArray(
-			keys.map((key) => set.has(key)),
-			keys
-		)
-		.serialize();
+	const watched = decode(serialized, keys);
+	return watched ? { watched } : unreadable;
 }
 
 /** Same tombstone flag and same watched set. Order is the catalogue's, so compare as sets. */

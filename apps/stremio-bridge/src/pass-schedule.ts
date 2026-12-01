@@ -41,9 +41,9 @@ export function rearmDelayMs(consecutiveFailures: number): number {
  * pass is due now, and is kept as it is.
  */
 export function coalescedAlarmAt(current: number | null, now: number): number {
-	const window = now + NUDGE_MS;
+	const latest = now + NUDGE_MS;
 
-	return current !== null && current <= window ? current : window;
+	return current !== null && current <= latest ? current : latest;
 }
 
 /** The stored status record's shape. Bumped when a field changes meaning, not when one is added. */

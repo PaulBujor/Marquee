@@ -7,7 +7,7 @@
  * name is still unconfirmed that is called out inline — the spike against a real account is what
  * settles it.
  */
-import watchedBitfieldPackage from 'stremio-watched-bitfield';
+import { decode, encode } from '../watched-field';
 import type { LibraryItem, LibraryItemState } from '../stremio';
 import type { AddonAction } from '../addon';
 
@@ -58,17 +58,10 @@ export function libraryItem(
 export function watchedBitfield(keys: string[]) {
 	return {
 		encode(watched: Iterable<string>): string {
-			const set = new Set(watched);
-			return watchedBitfieldPackage
-				.constructFromArray(
-					keys.map((key) => set.has(key)),
-					keys
-				)
-				.serialize();
+			return encode(keys, watched);
 		},
 		decode(serialized: string): string[] {
-			const field = watchedBitfieldPackage.constructAndResize(serialized, keys);
-			return keys.filter((key) => field.getVideo(key));
+			return decode(serialized, keys) ?? [];
 		}
 	};
 }
