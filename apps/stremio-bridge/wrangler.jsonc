@@ -79,7 +79,11 @@
 				// The preview bridge pairs against the production Marquee, because preview hosts are
 				// per-PR and a token minted against a preview D1 would not outlive that deploy.
 				"MARQUEE_API_URL": "https://marquee.paulbujor.net",
-				"STREMIO_API_URL": "https://api.strem.io/api"
+				"STREMIO_API_URL": "https://api.strem.io/api",
+				// Inert by default. Because that URL is production, a forgotten flag would deploy a
+				// preview worker that writes to real data, so the armed state has to be opt-in:
+				// override with `--var DRY_RUN:0` for the run that is meant to write.
+				"DRY_RUN": "1"
 			},
 			// The preview worker is a separate script, so it declares its own binding; its storage is
 			// separate from production's. The migration stays top-level, where wrangler reads classes.
