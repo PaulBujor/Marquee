@@ -1,7 +1,8 @@
-import { and, eq, gte, inArray, isNull, lte, min, or, type SQL } from 'drizzle-orm';
+import { and, desc, eq, gt, gte, inArray, isNull, like, lte, min, or, type SQL } from 'drizzle-orm';
 import {
 	episodes as episodesTable,
 	episodeWatches as episodeWatchesTable,
+	events as eventsTable,
 	media as mediaTable,
 	notificationLog,
 	pushSubscriptions,
@@ -27,6 +28,12 @@ const ACTIVE_SHOW_STATUSES = ['want_to_watch', 'watching', 'completed'] as const
 
 // Serial sends, so an unbounded run exceeds the Worker's CPU/subrequest budget and silently drops whoever came last.
 export const DIGEST_MAX_USERS_PER_RUN = 200;
+/** Past this many changed titles the sync summary names none of them. */
+const SYNCED_TITLE_CAP = 25;
+/** How many changed titles a small sync summary names. */
+const SYNCED_EXAMPLES = 2;
+/** `notification_log` rows for announced sync windows are keyed `<prefix><userId>::<sequence>`; see {@link syncedMarkerId}. */
+const SYNCED_MARKER_PREFIX = 'synced::';
 
 /** The user's local date (`YYYY-MM-DD`) and hour (0–23) for `now`, or a UTC fallback on a bad tz. */
 export function localDateHour(now: Date, timeZone: string | null): { date: string; hour: number } {
@@ -240,6 +247,148 @@ function singleItemPayload(item: ReleaseItem): PushPayload {
 	};
 }
 
+export interface SyncedTitleChange {
+	entityId: string;
+	title: string | null;
+	externalId: string | null;
+	changes: number;
+	/** `episode.watched` among `changes` — an `episode.unwatched` is a change but not a watch. */
+	watchedEpisodes: number;
+}
+
+function syncedExample(change: SyncedTitleChange): string {
+	const plural = change.changes === 1 ? '' : 's';
+	return change.watchedEpisodes === change.changes
+		? `${change.title} — ${change.changes} episode${plural} watched`
+		: `${change.title} — ${change.changes} change${plural}`;
+}
+
+/**
+ * One push describing everything a connected app changed, or null when nothing did. Wording stays
+ * "a connected app": `origin: 'api'` is any API client, and a token's label is free text.
+ */
+export function summariseSyncedChanges(changes: SyncedTitleChange[]): PushPayload | null {
+	if (changes.length === 0) return null;
+
+	const url = changes.length === 1 ? titleUrl(changes[0].externalId) : '/';
+	if (changes.length > SYNCED_TITLE_CAP) {
+		return {
+			title: 'Library updated',
+			body: `${SYNCED_TITLE_CAP}+ titles updated from a connected app`,
+			url,
+			tag: 'digest::synced'
+		};
+	}
+
+	const total = changes.reduce((sum, change) => sum + change.changes, 0);
+	const summary = `${total} change${total === 1 ? '' : 's'} synced from a connected app`;
+	const examples = [...changes]
+		.sort((a, b) => b.changes - a.changes)
+		.filter((change) => change.title !== null)
+		.slice(0, SYNCED_EXAMPLES)
+		.map(syncedExample);
+	return {
+		title: 'Library updated',
+		body: examples.length > 0 ? `${summary} — ${examples.join('; ')}` : summary,
+		url,
+		tag: 'digest::synced'
+	};
+}
+
+/**
+ * Everything an API client wrote since the last announced window. Any route under `/api/v1` stamps
+ * `origin: 'api'`, so this needs nothing from the client that made the change.
+ */
+async function findSyncedChanges(
+	db: Db,
+	userId: string,
+	afterSequence: number
+): Promise<{ titles: SyncedTitleChange[]; lastSequence: number }> {
+	const rows = await db
+		.select({
+			sequence: eventsTable.sequence,
+			entityId: eventsTable.entityId,
+			type: eventsTable.type,
+			title: mediaTable.title,
+			externalId: mediaTable.externalId
+		})
+		.from(eventsTable)
+		// A deleted title still counts as a change; it just can't be named.
+		.leftJoin(mediaTable, eq(mediaTable.id, eventsTable.entityId))
+		.where(
+			and(
+				eq(eventsTable.userId, userId),
+				eq(eventsTable.origin, 'api'),
+				gt(eventsTable.sequence, afterSequence)
+			)
+		);
+
+	const titles = new Map<string, SyncedTitleChange>();
+	let lastSequence = afterSequence;
+	for (const row of rows) {
+		lastSequence = Math.max(lastSequence, row.sequence);
+		const change = titles.get(row.entityId) ?? {
+			entityId: row.entityId,
+			title: row.title,
+			externalId: row.externalId,
+			changes: 0,
+			watchedEpisodes: 0
+		};
+		change.changes += 1;
+		if (row.type === 'episode.watched') change.watchedEpisodes += 1;
+		titles.set(row.entityId, change);
+	}
+	return { titles: [...titles.values()], lastSequence };
+}
+
+// Zero-padded so the text primary key's max is the numeric max.
+function syncedMarkerId(userId: string, sequence: number): string {
+	return `${SYNCED_MARKER_PREFIX}${userId}::${String(sequence).padStart(12, '0')}`;
+}
+
+/** Highest event sequence already announced to this user; 0 means nothing yet. */
+async function lastAnnouncedSequence(db: Db, userId: string): Promise<number> {
+	const [row] = await db
+		.select({ id: notificationLog.id })
+		.from(notificationLog)
+		.where(
+			and(eq(notificationLog.userId, userId), like(notificationLog.id, `${SYNCED_MARKER_PREFIX}%`))
+		)
+		.orderBy(desc(notificationLog.id))
+		.limit(1);
+	return row ? Number(row.id.slice(row.id.lastIndexOf(':') + 1)) : 0;
+}
+
+interface Delivery {
+	delivered: boolean;
+	sent: number;
+	pruned: number;
+}
+
+// Serial per subscription, so one gone endpoint is pruned without starving the others.
+async function deliver(
+	db: Db,
+	subs: PushSubscriptionRow[],
+	payload: PushPayload,
+	sender: PushSender
+): Promise<Delivery> {
+	const outcome: Delivery = { delivered: false, sent: 0, pruned: 0 };
+	for (const sub of subs) {
+		const result = await sender.send(
+			{ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
+			payload
+		);
+		if (result.ok) {
+			outcome.delivered = true;
+			outcome.sent += 1;
+		} else if (result.gone) {
+			await db.delete(pushSubscriptions).where(eq(pushSubscriptions.id, sub.id));
+			outcome.pruned += 1;
+		}
+	}
+	return outcome;
+}
+
 function groupReleases(items: ReleaseItem[]): ReleaseGroup[] {
 	if (items.length === 0) return [];
 
@@ -373,34 +522,35 @@ export async function sendNewReleaseDigest(
 		dueUsers += 1;
 
 		const from = subtractDays(date, GRACE_DAYS);
-		const candidates = await findReleases(db, userId, from, date);
-		if (candidates.length === 0) continue;
-		const fresh = await filterUnsent(db, candidates);
-		if (fresh.length === 0) continue;
+		const fresh = await filterUnsent(db, await findReleases(db, userId, from, date));
 
 		for (const group of groupReleases(fresh)) {
-			let delivered = false;
-			for (const sub of userSubs) {
-				const result = await sender.send(
-					{ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
-					group.payload
-				);
-				if (result.ok) {
-					delivered = true;
-					sent += 1;
-				} else if (result.gone) {
-					await db.delete(pushSubscriptions).where(eq(pushSubscriptions.id, sub.id));
-					pruned += 1;
-				}
-			}
+			const delivery = await deliver(db, userSubs, group.payload, sender);
+			sent += delivery.sent;
+			pruned += delivery.pruned;
 			// Per-release ledger writes: a later run finding one more episode must not re-notify the rest of the group.
-			if (delivered) {
+			if (delivery.delivered) {
 				for (const item of group.items) {
 					await db
 						.insert(notificationLog)
 						.values({ id: item.key, userId, sentAt: now })
 						.onConflictDoNothing();
 				}
+			}
+		}
+
+		// One push per window whatever the volume: the marker is the last event sequence announced.
+		const synced = await findSyncedChanges(db, userId, await lastAnnouncedSequence(db, userId));
+		const payload = summariseSyncedChanges(synced.titles);
+		if (payload) {
+			const delivery = await deliver(db, userSubs, payload, sender);
+			sent += delivery.sent;
+			pruned += delivery.pruned;
+			if (delivery.delivered) {
+				await db
+					.insert(notificationLog)
+					.values({ id: syncedMarkerId(userId, synced.lastSequence), userId, sentAt: now })
+					.onConflictDoNothing();
 			}
 		}
 	}
