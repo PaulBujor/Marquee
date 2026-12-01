@@ -98,13 +98,27 @@ describe('statusFrom', () => {
 			lastCounts: { applied: 3, conflicted: 1, skipped: 2 },
 			lastPlan: {
 				puts: [{ id: 'tt0133093', removed: false, watched: 'tt0133093:1:1w' }],
-				commands: [{ type: 'movie', id: 'tt0133093', status: 'completed' }]
+				commands: [{ type: 'movie', id: 'tt0133093', status: 'completed' }],
+				conflicts: [{ id: 'tt0903747', reason: 'no-video-keys' }]
 			},
 			consecutiveFailures: 2,
 			lastError: 'stremio said no'
 		};
 
 		expect(statusFrom(stored)).toEqual(stored);
+	});
+
+	// A sample stored before conflicts were recorded keeps the two lists it does have: the counts
+	// beside it still say how many there were, so dropping the sample would lose more than it gained.
+	it('keeps a sample stored without conflicts, and reports none', () => {
+		const puts = [{ id: 'tt0133093', removed: false, watched: 'tt0133093:1:1w' }];
+		const commands = [{ type: 'movie', id: 'tt0133093', status: 'completed' }];
+
+		expect(statusFrom({ lastPlan: { puts, commands } }).lastPlan).toEqual({
+			puts,
+			commands,
+			conflicts: []
+		});
 	});
 
 	// A counts object that is not three non-negative numbers is dropped whole, rather than shown as a
@@ -183,7 +197,8 @@ describe('afterRun', () => {
 	it('records a sample, and leaves the last applied time alone for it', () => {
 		const plan = {
 			puts: [{ id: 'tt0133093', removed: false, watched: 'tt0133093:1:1w' }],
-			commands: []
+			commands: [],
+			conflicts: []
 		};
 		const status = afterRun(
 			{ ...previous, lastAppliedAt: 'yesterday' },

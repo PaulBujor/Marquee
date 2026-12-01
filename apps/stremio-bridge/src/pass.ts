@@ -36,6 +36,12 @@ export const WRITES_MAX = 750;
 /** How much of a dry run's plan the status carries: the first few of each, never the whole library. */
 const PLAN_SAMPLE_MAX = 5;
 
+/**
+ * The same sample for `conflicts`, which is the count that needs explaining rather than a write to
+ * recognise — but a pattern repeated across a whole library is one bug, so a handful names it.
+ */
+export const CONFLICT_SAMPLE_MAX = 10;
+
 /** Where a pass keeps the series orderings it has already looked up. */
 export interface OrderingStore {
 	/** The orderings already known for these series ids. An id with no entry is looked up. */
@@ -156,7 +162,8 @@ function dryRun(
 				removed: item.removed,
 				watched: item.state?.watched ?? ''
 			})),
-			commands: plan.commands.slice(0, PLAN_SAMPLE_MAX)
+			commands: plan.commands.slice(0, PLAN_SAMPLE_MAX),
+			conflicts: plan.conflicts.slice(0, CONFLICT_SAMPLE_MAX)
 		},
 		// What the same input applies once the switch is off, so the two are comparable by eye.
 		counts: {

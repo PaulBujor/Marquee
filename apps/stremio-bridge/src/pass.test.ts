@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { LibraryEntry } from './marquee';
 import {
 	CATALOGUE_LOOKUPS_MAX,
+	CONFLICT_SAMPLE_MAX,
 	type OrderingStore,
 	orderingsToFetch,
 	reconcilePass,
@@ -369,6 +370,30 @@ describe('a dry run', () => {
 
 		expect(result.counts.applied).toBe(7);
 		expect(result.plan?.commands).toHaveLength(5);
+	});
+
+	// The count that needs explaining is `conflicted`, and a reason is the whole explanation.
+	it('samples the conflicts with the reason each was left undecided', async () => {
+		const { pass } = run({ items: [seriesItem(SERIES, [], KEYS)], series: {}, dryRun: true });
+
+		const result = await pass;
+
+		expect(result.counts.conflicted).toBe(1);
+		expect(result.plan?.conflicts).toEqual([{ id: SERIES, reason: 'no-video-keys' }]);
+	});
+
+	it('caps the conflicts it samples', async () => {
+		const count = CONFLICT_SAMPLE_MAX + 3;
+		const items = Array.from({ length: count }, (_, index) => {
+			const id = `tt${30_000_000 + index}`;
+			return seriesItem(id, [], [`${id}:1:1`]);
+		});
+		const { pass } = run({ items, series: {}, dryRun: true });
+
+		const result = await pass;
+
+		expect(result.counts.conflicted).toBe(count);
+		expect(result.plan?.conflicts).toHaveLength(CONFLICT_SAMPLE_MAX);
 	});
 
 	// Unset and `'0'` are both "apply": only `'1'` arms the switch, and that comparison is the room's.
