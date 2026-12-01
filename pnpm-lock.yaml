@@ -10,9 +10,9 @@ importers:
 
   apps/stremio-bridge:
     dependencies:
-      stremio-watched-bitfield:
-        specifier: ^1.1.0
-        version: 1.1.0
+      pako:
+        specifier: ^1.0.11
+        version: 1.0.11
     devDependencies:
       '@eslint/js':
         specifier: ^10.0.1
@@ -29,6 +29,9 @@ importers:
       prettier:
         specifier: ^3.9.10
         version: 3.9.10
+      stremio-watched-bitfield:
+        specifier: ^1.1.0
+        version: 1.1.0
       typescript:
         specifier: ^6.0.3
         version: 6.0.3
