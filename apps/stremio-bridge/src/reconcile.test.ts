@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+	CREATES_MAX,
 	planReconcile,
 	type MarqueeTitle,
 	type ReconcileInput,
@@ -245,21 +246,62 @@ describe('adopting Stremio', () => {
 	});
 });
 
-describe('what it refuses to decide', () => {
-	it('will not address a title Stremio never had', () => {
-		const result = plan({ entries: [title()] });
+describe('a title only Marquee has', () => {
+	// Two-way means the title appears in Stremio. The merge emits the intent and nothing else: the item
+	// it becomes needs the catalogue's name and poster, which is not this module's to read.
+	it('plans a create, with the watched set Marquee holds', () => {
+		const result = plan({ entries: [title({ watched: [KEYS[0]] })] });
 
-		expect(result.conflicts).toEqual([{ id: SERIES, reason: 'not-in-stremio' }]);
+		expect(result.creates).toEqual([title({ watched: [KEYS[0]] })]);
 		expect(result.puts).toEqual([]);
+		expect(result.conflicts).toEqual([]);
+	});
+
+	// A tombstone is not a title to add: Marquee took it off the list, so both sides already agree.
+	it('never creates a tombstoned title, and records nothing to agree on', () => {
+		const result = plan({
+			entries: [title({ removed: true, watched: [KEYS[0]] })],
+			snapshot: { [SERIES]: { removed: false, watched: [KEYS[0]] } }
+		});
+
+		expect(result.creates).toEqual([]);
+		expect(result.conflicts).toEqual([]);
 		expect(result.snapshot).toEqual({});
+	});
+
+	// A create is a write, and the ceiling is the pass's subrequest budget: what it leaves over is
+	// planned again next pass, and counted rather than silently dropped.
+	it('caps the creates it plans, and counts the ones it left out', () => {
+		const overflow = 3;
+		const entries = Array.from({ length: CREATES_MAX + overflow }, (_, index) =>
+			title({ id: `tt${40_000_000 + index}` })
+		);
+
+		const result = plan({ entries });
+
+		expect(result.creates).toHaveLength(CREATES_MAX);
+		expect(result.createsCapped).toBe(overflow);
+		expect(result.truncated).toBe(true);
+		expect(result.snapshot).toEqual({});
+	});
+
+	it("counts a create against the plan's writes", () => {
+		const result = plan({ entries: [title()], maxWrites: 0 });
+
+		expect(result.creates).toEqual([]);
+		expect(result.truncated).toBe(true);
 	});
 
 	it('refuses a projection entry that is not an IMDb id', () => {
 		const result = plan({ entries: [title({ id: 'tmdb:1396' })] });
 
 		expect(result.conflicts).toEqual([{ id: 'tmdb:1396', reason: 'invalid-entry' }]);
+		// No id Stremio could address, so there is nothing to add either.
+		expect(result.creates).toEqual([]);
 	});
+});
 
+describe('what it refuses to decide', () => {
 	it('refuses a projection that contradicts the item it names', () => {
 		const result = plan({ items: [seriesItem()], entries: [title({ type: 'movie' })] });
 

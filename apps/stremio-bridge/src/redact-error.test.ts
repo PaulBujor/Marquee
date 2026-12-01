@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { listLibrary, MarqueeError } from './marquee';
 import { afterRun, redactError, statusFrom } from './pass-schedule';
 
-const counts = { applied: 0, conflicted: 0, skipped: 0 };
+const counts = { applied: 0, created: 0, conflicted: 0, skipped: 0 };
 
 describe('redactError', () => {
 	it('leaves an ordinary message alone', () => {
