@@ -47,8 +47,12 @@ export function coalescedAlarmAt(current: number | null, now: number): number {
 	return current !== null && current <= latest ? current : latest;
 }
 
-/** The stored status record's shape. Bumped when a field changes meaning, not when one is added. */
-export const STATUS_VERSION = 1;
+/**
+ * The stored status record's shape. Bumped when a field changes meaning, not when one is added — and
+ * 2 is the bump that made a zero-count record readable: a record written before it cannot say whether
+ * the handle ran a pass that found nothing or refused to run at all.
+ */
+export const STATUS_VERSION = 2;
 
 /** What one pass did, by outcome. A title in `conflicted` was deliberately not decided; see `reconcile`. */
 export interface PassCounts {
@@ -77,6 +81,13 @@ export interface PlanSample {
 }
 
 /**
+ * Why a pass did not run at all. A refusal is not a failure: nothing was attempted, so there is no
+ * error and nothing to retry on a schedule — but a status that only carries counts and an error
+ * cannot tell it apart from a healthy pass that found nothing to do.
+ */
+export type BlockReason = 'auth-failed';
+
+/**
  * What the status page shows and the alarm schedule reads back: the last pass, what it did, the last
  * pass that applied anything, and how badly the passes have been going.
  */
@@ -90,6 +101,8 @@ export interface RoomStatus {
 	lastPlan: PlanSample | null;
 	consecutiveFailures: number;
 	lastError: string | null;
+	/** Set when the pass refused to run, so an idle handle and a parked one cannot read alike. */
+	blocked: BlockReason | null;
 }
 
 /**
@@ -110,7 +123,10 @@ export function statusFrom(stored: unknown): RoomStatus {
 		lastPlan: planFrom(value.lastPlan),
 		consecutiveFailures:
 			typeof value.consecutiveFailures === 'number' ? value.consecutiveFailures : 0,
-		lastError: redactError(text(value.lastError))
+		lastError: redactError(text(value.lastError)),
+		// Absent on a record written before a block could be recorded, which is a handle that either
+		// ran or had nothing to run: not blocked, by the only reading available.
+		blocked: value.blocked === 'auth-failed' ? 'auth-failed' : null
 	};
 }
 
@@ -138,14 +154,17 @@ export function redactError(error: string | null): string | null {
  * The status after one pass. A failure counts toward the backoff and keeps the last error, a
  * success resets both — so a room that recovers stops advertising the outage that ended.
  *
- * `plan` is the dry run's sample, which is also what marks the pass as one.
+ * `plan` is the dry run's sample, which is also what marks the pass as one. `blocked` is why this pass
+ * did not run: it clears the moment one does, so a re-paired handle stops advertising a refusal the
+ * next pass has already disproved.
  */
 export function afterRun(
 	previous: RoomStatus,
 	ranAt: string,
 	error: string | null,
 	counts: PassCounts,
-	plan: PlanSample | null = null
+	plan: PlanSample | null = null,
+	blocked: BlockReason | null = null
 ): RoomStatus {
 	return {
 		...previous,
@@ -158,7 +177,8 @@ export function afterRun(
 		lastCounts: counts,
 		lastPlan: plan,
 		consecutiveFailures: error === null ? 0 : previous.consecutiveFailures + 1,
-		lastError: redactError(error)
+		lastError: redactError(error),
+		blocked
 	};
 }
 

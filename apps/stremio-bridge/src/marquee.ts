@@ -44,9 +44,9 @@ const BODY_MAX = 120;
  * one failure the status cannot tell apart from a dead token, and those two headers are what
  * identifies it after the fact; the body's first words travel in the message for the same reason.
  *
- * The rest classify exactly as `queue.ts` treats the inbound path: 401 and 403 are a dead token,
- * which only pairing again recovers; 429 and 5xx are a wait; 400 is a request the receiver refused,
- * so replaying the same bytes changes nothing.
+ * The rest classify exactly as `queue.ts` treats the inbound path: 401 is a dead token, which only
+ * pairing again recovers; 403 is not — see `isDeadToken`; 429 and 5xx are a wait; 400 is a request
+ * the receiver refused, so replaying the same bytes changes nothing.
  */
 export class MarqueeError extends Error {
 	readonly status: number;
@@ -63,6 +63,13 @@ export class MarqueeError extends Error {
 		this.server = response?.headers.get('server') ?? null;
 	}
 }
+
+/**
+ * Whether an answer means the stored token is dead: **only** 401, which is what our own auth path
+ * answers and the one answer no retry changes. A 403 is never ours — it comes from whatever stands
+ * in front of the Worker — so it says nothing about the credential and is an outage like any other.
+ */
+export const isDeadToken = (status: number): boolean => status === 401;
 
 export interface MarqueeClient {
 	/**

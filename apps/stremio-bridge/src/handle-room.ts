@@ -16,7 +16,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { markAuthFailed, readBridge, shortHandle } from './bridges';
 import { CINEMETA_API_URL } from './cinemeta';
-import { MarqueeError } from './marquee';
+import { MarqueeError, isDeadToken } from './marquee';
 import { type OrderingStore, type PassResult, reconcilePass } from './pass';
 import {
 	BACKOFF_BASE_MS,
@@ -25,7 +25,8 @@ import {
 	afterRun,
 	coalescedAlarmAt,
 	rearmDelayMs,
-	statusFrom
+	statusFrom,
+	type BlockReason
 } from './pass-schedule';
 import type { Snapshot } from './reconcile';
 
@@ -68,17 +69,18 @@ export class HandleRoom extends DurableObject<Env> {
 
 		const previous = statusFrom(await this.ctx.storage.get<unknown>(STATUS_KEY));
 		let result: PassResult | null = null;
+		let blocked: BlockReason | null = null;
 		let error: string | null = null;
 
 		try {
-			result = await this.runPass();
+			({ result, blocked } = await this.runPass());
 		} catch (thrown) {
 			error = thrown instanceof Error ? thrown.message : String(thrown);
 		}
 
 		const counts = result?.counts ?? ZERO_COUNTS;
 		const plan = result?.plan ?? null;
-		const status = afterRun(previous, new Date().toISOString(), error, counts, plan);
+		const status = afterRun(previous, new Date().toISOString(), error, counts, plan, blocked);
 		await this.ctx.storage.put(STATUS_KEY, status);
 
 		// A truncated plan is work still owed, so it is followed on inside the nudge window; the daily
@@ -98,7 +100,12 @@ export class HandleRoom extends DurableObject<Env> {
 			console.error(
 				`[room] ${where} pass failed (${status.consecutiveFailures} in a row): ${error}`
 			);
-		else if (!result) console.log(`[room] ${where} pass skipped: nothing to reconcile with`);
+		else if (!result)
+			console.log(
+				`[room] ${where} pass skipped: ${
+					blocked === 'auth-failed' ? 'Marquee rejected the token' : 'nothing to reconcile with'
+				}`
+			);
 		else if (plan)
 			console.log(
 				`[room] ${where} dry run: ${counts.applied} would be applied, ${counts.conflicted} conflicted, ${counts.skipped} skipped`
@@ -120,14 +127,18 @@ export class HandleRoom extends DurableObject<Env> {
 	/**
 	 * One pass, and the only part of it that needs workerd: the handle from the id, the credentials
 	 * from KV, and the refusal only Marquee's token can cause. Null when there was nothing to
-	 * reconcile with — recorded as a skip, never as a pass that found nothing to do.
+	 * reconcile with — recorded as a skip, never as a pass that found nothing to do — and a `blocked`
+	 * reason when the skip is a refusal rather than an idle handle.
 	 */
-	private async runPass(): Promise<PassResult | null> {
+	private async runPass(): Promise<{ result: PassResult | null; blocked: BlockReason | null }> {
 		const handle = this.ctx.id.name;
 		const bridge = handle ? await readBridge(this.env.BRIDGES, handle) : null;
 		// Unpaired, or Marquee already rejected this bridge's token: there is nothing to read, and a
-		// pass would fail the same way. A re-pair writes a fresh record and nudges the room.
-		if (!handle || !bridge || bridge.authFailedAt) return null;
+		// pass would fail the same way. A re-pair writes a fresh record and nudges the room, so the
+		// refusal is one step from recovery — but the skip has to say which case it was, because a
+		// zero-count status on its own reads as a healthy handle with nothing to do.
+		if (!handle || !bridge) return { result: null, blocked: null };
+		if (bridge.authFailedAt) return { result: null, blocked: 'auth-failed' };
 
 		try {
 			const result = await reconcilePass({
@@ -144,11 +155,13 @@ export class HandleRoom extends DurableObject<Env> {
 			// merge sees Marquee behind it on the next pass and tries again. A dry run hands back no
 			// agreement at all, so nothing is recorded for the writes it did not make.
 			if (result.snapshot) await writeSnapshot(this.ctx.storage, result.snapshot);
-			return result;
+			return { result, blocked: null };
 		} catch (thrown) {
 			// The one failure with a decision in it: a rejected token never heals by being retried, so
-			// it is recorded for the configure page to show. Everything else is the alarm's to back off.
-			if (thrown instanceof MarqueeError && (thrown.status === 401 || thrown.status === 403))
+			// it is recorded for the configure page to show. Only a 401 — the answer our own auth gives
+			// — is that; a 403 comes from in front of the Worker, so it is a transient outage and rides
+			// the alarm's backoff like any other failure.
+			if (thrown instanceof MarqueeError && isDeadToken(thrown.status))
 				await markAuthFailed(this.env.BRIDGES, handle, bridge);
 			throw thrown;
 		}
