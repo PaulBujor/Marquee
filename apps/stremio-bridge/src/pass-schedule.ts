@@ -104,8 +104,28 @@ export function statusFrom(stored: unknown): RoomStatus {
 		lastPlan: planFrom(value.lastPlan),
 		consecutiveFailures:
 			typeof value.consecutiveFailures === 'number' ? value.consecutiveFailures : 0,
-		lastError: text(value.lastError)
+		lastError: redactError(text(value.lastError))
 	};
+}
+
+const MAX_ERROR_LENGTH = 200;
+
+/**
+ * The one field on the status route that is free text, so the one that could carry something it
+ * should not. The route is handle-keyed — a capability that already authorises writes — so the bar
+ * is not secrecy, it is not volunteering a credential or a full URL to a page that gets pasted into
+ * bug reports.
+ *
+ * Redacted on the way in *and* on the way out, because a room that stored an unreadable error
+ * before this rule existed must not keep serving it.
+ */
+export function redactError(error: string | null): string | null {
+	if (error === null) return null;
+
+	return error
+		.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[url]')
+		.replace(/\b(Bearer|Basic)\s+\S+/gi, '[credential]')
+		.slice(0, MAX_ERROR_LENGTH);
 }
 
 /**
@@ -132,7 +152,7 @@ export function afterRun(
 		lastCounts: counts,
 		lastPlan: plan,
 		consecutiveFailures: error === null ? 0 : previous.consecutiveFailures + 1,
-		lastError: error
+		lastError: redactError(error)
 	};
 }
 
