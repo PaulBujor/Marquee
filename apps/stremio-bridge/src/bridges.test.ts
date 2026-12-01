@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+	clearAuthFailed,
 	deleteBridge,
 	isHandle,
+	markAuthFailed,
 	newHandle,
 	readBridge,
 	writeBridge,
@@ -82,5 +84,41 @@ describe('bridge records', () => {
 		await deleteBridge(kv, handle);
 
 		expect(await readBridge(kv, handle)).toBeNull();
+	});
+});
+
+describe('the auth-failed stamp', () => {
+	it('records the rejection once, and clears it again', async () => {
+		const kv = memoryKv();
+		const handle = newHandle();
+		await writeBridge(kv, handle, record);
+
+		await markAuthFailed(kv, handle, record);
+
+		const stamped = await readBridge(kv, handle);
+		expect(stamped?.authFailedAt).toEqual(expect.any(String));
+		// A second pass must not move the timestamp: it says when the token stopped working.
+		await markAuthFailed(kv, handle, stamped!);
+		expect(await readBridge(kv, handle)).toEqual(stamped);
+
+		await clearAuthFailed(kv, handle, stamped!);
+		expect(await readBridge(kv, handle)).toEqual(record);
+	});
+
+	// The record is read minutes before the write, so a re-pair can land in between. Writing over
+	// it would restore the credentials that re-pair has already replaced.
+	it('refuses to write over a pairing that was replaced since it was read', async () => {
+		const kv = memoryKv();
+		const handle = newHandle();
+		await writeBridge(kv, handle, record);
+
+		const repaired = { ...record, marqueeToken: 'mqr_new', createdAt: '2026-02-01T00:00:00.000Z' };
+		await writeBridge(kv, handle, repaired);
+
+		await markAuthFailed(kv, handle, record);
+		expect(await readBridge(kv, handle)).toEqual(repaired);
+
+		await clearAuthFailed(kv, handle, { ...repaired, authFailedAt: 'stale' });
+		expect(await readBridge(kv, handle)).toEqual(repaired);
 	});
 });

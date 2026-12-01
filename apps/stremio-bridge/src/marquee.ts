@@ -15,8 +15,12 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const BATCH_MAX = 500;
 const EPISODES_MAX = 500;
 
-/** A paged read this long is not a library, it is a cursor that never ends. */
-const PAGES_MAX = 100;
+/**
+ * A paged read this long is not a library, it is a cursor that never ends. It is also a term in the
+ * pass's subrequest budget (see `pass.ts`), not a free ceiling: at 100 entries a page this is 2,000
+ * titles, and every page past that budget is one the pass cannot also spend on its writes.
+ */
+const PAGES_MAX = 20;
 
 /** How much of a refusal's `detail` travels: enough to name the item, too little to be a payload. */
 const DETAIL_MAX = 200;
@@ -53,7 +57,7 @@ export interface MarqueeClient {
  */
 export type LibraryCommand = { type: MediaType; id: string } & Intent;
 
-export type LibraryBatchFailureCode = 'unresolved' | 'not_found' | 'upstream_unavailable';
+type LibraryBatchFailureCode = 'unresolved' | 'not_found' | 'upstream_unavailable';
 
 /** What a batch did, per title: `failed` names the ones that did not apply and why. */
 export interface LibraryBatchResult {

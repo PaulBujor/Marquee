@@ -9,14 +9,18 @@
  *
  * What a pass *does* lives in `pass.ts`, which takes its clients as arguments; what is here is what
  * needs workerd — the storage, the alarm, and the KV record the credentials come from.
+ *
+ * The alarm is armed twice: once before the pass, so an invocation killed mid-pass still leaves one
+ * behind, and once after it with the schedule the pass earned.
  */
 import { DurableObject } from 'cloudflare:workers';
 import { markAuthFailed, readBridge, shortHandle } from './bridges';
 import { CINEMETA_API_URL } from './cinemeta';
 import { MarqueeError } from './marquee';
-import { type OrderingStore, reconcilePass } from './pass';
+import { type OrderingStore, type PassResult, reconcilePass } from './pass';
 import {
-	type PassCounts,
+	BACKOFF_BASE_MS,
+	NUDGE_MS,
 	ZERO_COUNTS,
 	afterRun,
 	coalescedAlarmAt,
@@ -55,25 +59,43 @@ export class HandleRoom extends DurableObject<Env> {
 	}
 
 	async alarm(): Promise<void> {
+		// Armed before the pass, not only after it: firing consumes the alarm, so an invocation killed
+		// mid-pass — CPU or wall limit, a deploy, an eviction — would leave a handle with no alarm at
+		// all, and nothing re-arms a room that only Marquee-side changes ever need. The normal path
+		// below replaces this with the schedule it actually wants.
+		const safetyNetAt = Date.now() + BACKOFF_BASE_MS;
+		await this.ctx.storage.setAlarm(safetyNetAt);
+
 		const previous = statusFrom(await this.ctx.storage.get<unknown>(STATUS_KEY));
-		let counts: PassCounts = ZERO_COUNTS;
+		let result: PassResult | null = null;
 		let error: string | null = null;
 
 		try {
-			counts = await this.runPass();
+			result = await this.runPass();
 		} catch (thrown) {
 			error = thrown instanceof Error ? thrown.message : String(thrown);
 		}
 
+		const counts = result?.counts ?? ZERO_COUNTS;
 		const status = afterRun(previous, new Date().toISOString(), error, counts);
 		await this.ctx.storage.put(STATUS_KEY, status);
-		await this.ctx.storage.setAlarm(Date.now() + rearmDelayMs(status.consecutiveFailures));
+
+		// A truncated plan is work still owed, so it is followed on inside the nudge window; the daily
+		// floor is for a handle whose outbound side has nothing to wait for.
+		const delay = result?.truncated ? NUDGE_MS : rearmDelayMs(status.consecutiveFailures);
+		// A pending alarm earlier than the safety net is a nudge that arrived while the pass was
+		// running — the echo of the very change that prompted it — and that is fresher news than this
+		// schedule. Pushing it out would leave the user's own change waiting for a day.
+		const pending = await this.ctx.storage.getAlarm();
+		if (pending === null || pending >= safetyNetAt)
+			await this.ctx.storage.setAlarm(Date.now() + delay);
 
 		const where = shortHandle(this.ctx.id.name ?? '');
 		if (error)
 			console.error(
 				`[room] ${where} pass failed (${status.consecutiveFailures} in a row): ${error}`
 			);
+		else if (!result) console.log(`[room] ${where} pass skipped: nothing to reconcile with`);
 		else
 			console.log(
 				`[room] ${where} pass: ${counts.applied} applied, ${counts.conflicted} conflicted, ${counts.skipped} skipped`
@@ -90,14 +112,15 @@ export class HandleRoom extends DurableObject<Env> {
 
 	/**
 	 * One pass, and the only part of it that needs workerd: the handle from the id, the credentials
-	 * from KV, and the refusal only Marquee's token can cause.
+	 * from KV, and the refusal only Marquee's token can cause. Null when there was nothing to
+	 * reconcile with — recorded as a skip, never as a pass that found nothing to do.
 	 */
-	private async runPass(): Promise<PassCounts> {
+	private async runPass(): Promise<PassResult | null> {
 		const handle = this.ctx.id.name;
 		const bridge = handle ? await readBridge(this.env.BRIDGES, handle) : null;
 		// Unpaired, or Marquee already rejected this bridge's token: there is nothing to read, and a
 		// pass would fail the same way. A re-pair writes a fresh record and nudges the room.
-		if (!handle || !bridge || bridge.authFailedAt) return ZERO_COUNTS;
+		if (!handle || !bridge || bridge.authFailedAt) return null;
 
 		try {
 			const result = await reconcilePass({
@@ -112,7 +135,7 @@ export class HandleRoom extends DurableObject<Env> {
 			// re-plans from the previous agreement. A command Marquee refuses does not hold it back — the
 			// merge sees Marquee behind it on the next pass and tries again.
 			await writeSnapshot(this.ctx.storage, result.snapshot);
-			return result.counts;
+			return result;
 		} catch (thrown) {
 			// The one failure with a decision in it: a rejected token never heals by being retried, so
 			// it is recorded for the configure page to show. Everything else is the alarm's to back off.
@@ -123,7 +146,15 @@ export class HandleRoom extends DurableObject<Env> {
 	}
 }
 
-/** The agreement the merge was last able to reach; empty until a pass records one. */
+/**
+ * The agreement the merge was last able to reach; empty until a pass records one.
+ *
+ * shortcut: one storage value for the whole library, which a large and heavily-watched one can push
+ * towards the per-value ceiling — and a `put` that throws leaves the agreement behind the writes
+ * that already landed. Sharding it per title is the fix, exactly as the orderings below are; it
+ * needs the current per-value limit confirmed first, because a snapshot written in pieces stops
+ * being atomic.
+ */
 export async function readSnapshot(storage: DurableObjectStorage): Promise<Snapshot> {
 	const record = await storage.get<SnapshotRecord>(SNAPSHOT_KEY);
 

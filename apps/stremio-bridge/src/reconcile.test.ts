@@ -178,6 +178,25 @@ describe('Stremio moved', () => {
 		// The snapshot does not move: the next run has to see the same divergence.
 		expect(result.snapshot[SERIES]).toEqual({ removed: false, watched: [KEYS[0]] });
 	});
+
+	// A pass that put Stremio's field but died before recording the agreement re-enters here. When
+	// Marquee knows an episode the catalogue ordering lacks, the merged set can never equal what
+	// Stremio now holds, so the agreement fast path never matches and the title stays conflicted —
+	// no writes, and no Marquee change for it either. Pinned, not fixed: a resolution needs the
+	// applied marker, so the pass writes the snapshot before it can be lost this way instead.
+	it('stays conflicted when a landed put left the snapshot behind and an episode is unfamiliar', () => {
+		const unfamiliar = `${SERIES}:1:9`;
+
+		const result = plan({
+			items: [seriesItem({ watched: [KEYS[0]] })],
+			entries: [title({ watched: [KEYS[0], unfamiliar] })],
+			snapshot: { [SERIES]: { removed: false, watched: [] } }
+		});
+
+		expect(result.conflicts).toEqual([{ id: SERIES, reason: 'stremio-changed' }]);
+		expect(result.puts).toEqual([]);
+		expect(result.snapshot[SERIES]).toEqual({ removed: false, watched: [] });
+	});
 });
 
 describe('adopting Stremio', () => {
@@ -273,6 +292,28 @@ describe('what it refuses to decide', () => {
 		}
 	});
 
+	// The library's `constructAndResize` computes `offset = (length - 1) - indexOf(lastVideoId)` and
+	// answers a **blank field** when that is negative — a video prepended to the front of the
+	// catalogue — instead of raising. Read as-is that is a well-formed "nothing watched", which the
+	// next pass would then write back over the user's history.
+	it('refuses a field whose ordering gained a video at the front', () => {
+		const before = seriesItem({ watched: [KEYS[0], KEYS[2]] });
+		const prepended = [`${SERIES}:0:1`, ...KEYS];
+
+		const result = planReconcile({
+			items: [before],
+			entries: [title({ watched: [] })],
+			snapshot: {},
+			videoKeys: { [SERIES]: prepended }
+		});
+
+		// Not an empty watched set, and no agreement recorded from one.
+		expect(result.conflicts).toEqual([{ id: SERIES, reason: 'unreadable-watched' }]);
+		expect(result.puts).toEqual([]);
+		expect(result.commands).toEqual([]);
+		expect(result.snapshot).toEqual({});
+	});
+
 	it('conflicts rather than throwing on an item with no state to read', () => {
 		const base = seriesItem();
 
@@ -300,6 +341,20 @@ describe('what it refuses to decide', () => {
 		});
 
 		expect(result.conflicts).toEqual([{ id: SERIES, reason: 'unreadable-watched' }]);
+		// The one unreadable case a fresh look-up heals, so the pass drops the ordering and refetches.
+		expect(result.staleOrderings).toEqual([SERIES]);
+	});
+
+	// A field that fits no ordering of its own universe is Stremio's to rewrite; asking Cinemeta
+	// again answers exactly the same, and only spends the pass's subrequests.
+	it('does not ask for a new ordering when the stored field itself is what cannot be read', () => {
+		const result = plan({
+			items: [seriesItem({ watched: [KEYS[2]] })],
+			videoKeys: { [SERIES]: [`${SERIES}:0:1`, ...KEYS] }
+		});
+
+		expect(result.conflicts).toEqual([{ id: SERIES, reason: 'unreadable-watched' }]);
+		expect(result.staleOrderings).toEqual([]);
 	});
 
 	it('forgets a title both sides have dropped', () => {
@@ -307,6 +362,36 @@ describe('what it refuses to decide', () => {
 
 		expect(result.snapshot).toEqual({});
 		expect(result.conflicts).toEqual([]);
+	});
+});
+
+describe('the per-pass write budget', () => {
+	// A pass shares its invocation's subrequest ceiling, so a plan bigger than the budget is applied
+	// over several passes. A title it did not write must not be recorded as agreed either — the next
+	// pass would then see Stremio disagreeing with the snapshot and refuse it for ever.
+	it('stops at the budget and leaves the rest to be planned again', () => {
+		// Two movies: each is a command Marquee has not seen, and neither needs a catalogue ordering.
+		const result = planReconcile({
+			items: [
+				libraryItem({ _id: 'tt0133093', state: { watched: ['tt0133093'] } }),
+				libraryItem({ _id: 'tt0068646', state: { watched: ['tt0068646'] } })
+			],
+			entries: [],
+			snapshot: {},
+			videoKeys: {},
+			maxWrites: 1
+		});
+
+		expect(result.commands).toHaveLength(1);
+		expect(result.truncated).toBe(true);
+		expect(Object.keys(result.snapshot)).toEqual([result.commands[0]?.id]);
+	});
+
+	it('is not truncated when everything fits', () => {
+		const result = plan({ items: [seriesItem({ watched: [KEYS[0]] })], maxWrites: 1 });
+
+		expect(result.truncated).toBe(false);
+		expect(result.snapshot[SERIES]).toEqual({ removed: false, watched: [KEYS[0]] });
 	});
 });
 

@@ -9,14 +9,10 @@
  */
 import watchedBitfieldPackage from 'stremio-watched-bitfield';
 import type { LibraryItem, LibraryItemState } from '../stremio';
+import type { AddonAction } from '../addon';
 
 // Re-exported from the client, so a fixture never drifts from the shape the bridge itself reads.
-export type {
-	LibraryItem,
-	LibraryItemBehaviorHints,
-	LibraryItemState,
-	LibraryItemType
-} from '../stremio';
+export type { LibraryItem, LibraryItemState } from '../stremio';
 
 /** Stremio's answer when the account has sync turned off — including for an unknown key. */
 const SYNC_DISABLED = { code: 5992, message: 'Sync disabled' } as const;
@@ -76,8 +72,6 @@ export function watchedBitfield(keys: string[]) {
 		}
 	};
 }
-
-export type AddonAction = import('../addon').AddonAction;
 
 export interface AddonEventOptions {
 	handle: string;

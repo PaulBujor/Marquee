@@ -392,9 +392,10 @@ sequenceDiagram
 			<section>
 				<h2><span class="num">4</span>Outbound: the user acts in Marquee</h2>
 				<p>
-					A cron walks every handle. The Durable Object reads both sides, merges against its
-					snapshot, and writes <strong>only what actually changed</strong> — in both directions,
-					because a reconcile is not a one-way push.
+					There is no cron sweeping handles: a pass is triggered by a nudge, and a handle that
+					hears none still reconciles once a day (see &sect;7). The Durable Object reads both
+					sides, merges against its snapshot, and writes <strong>only what actually changed</strong>
+					— in both directions, because a reconcile is not a one-way push.
 				</p>
 				<pre class="mermaid">
 sequenceDiagram
@@ -448,8 +449,8 @@ flowchart TD
   D --&gt;|"one side"| F["apply that side"]
   D --&gt;|"both sides"| G{"same field?"}
   G --&gt;|"yes"| H["they agree"]
-  G --&gt;|"no"| I["watched bits: UNION&lt;br/&gt;removed: not-removed wins&lt;br/&gt;status: follow the changed side"]
-  I --&gt; J["no watched bit is ever deleted"]
+  G --&gt;|"no"| I["both moved: the merge refuses&lt;br/&gt;(stremio-changed) — Stremio's change&lt;br/&gt;reaches Marquee through the inbound queue"]
+  I --&gt; J["no watched bit is ever deleted&lt;br/&gt;an un-watch is not expressible"]
 
   style A fill:#1a1e22,stroke:#2dd4bf,color:#e6e8ea
   style I fill:#1a1e22,stroke:#f0b429,color:#e6e8ea
@@ -457,9 +458,12 @@ flowchart TD
 				</pre>
 				<ul class="legend">
 					<li>
-						<strong>Union, not last-write-wins:</strong> Stremio knowing episode 5 and Marquee
-						knowing episode 6 resolves to both. Choosing a winner would delete a watch that
-						happened.
+						<strong>Union, not last-write-wins:</strong> when one side moved and the other is
+						where the snapshot left it, Stremio knowing episode 5 and Marquee knowing episode 6
+						resolves to both. Choosing a winner would delete a watch that happened. When
+						<em>both</em> moved the merge writes nothing at all: Stremio's half arrives as the
+						user's intent through the inbound queue, and echoing a guess back over it would be
+						the one thing this section promises never to do.
 					</li>
 					<li>
 						<strong><code>_mtime</code> is recorded, never arbitrating.</strong> Stremio bumps it on
@@ -563,7 +567,7 @@ flowchart TD
 				</p>
 				<pre class="mermaid">
 flowchart LR
-  M["a change in Marquee&lt;br/&gt;or a manual sync now"] --&gt; AL
+  M["pairing, or the first event&lt;br/&gt;after it"] --&gt; AL
   Q["inbound command&lt;br/&gt;Queue — the only durable edge"] --&gt; A
   DF["daily floor"] --&gt; A
 
@@ -591,8 +595,14 @@ flowchart LR
 						come with the primitive; there is no extra binding, no DLQ and nothing to shard.
 					</li>
 					<li>
-						<strong>Daily floor</strong> — so a dead alarm means a handle is stale and
-						<em>visible</em> on its status page, not stuck forever.
+						<strong>Daily floor</strong> — so a handle nothing nudges is a day stale at worst,
+						and <em>visible</em> on its status page. The alarm is armed again before the pass
+						runs, so an invocation killed mid-pass still leaves one behind.
+					</li>
+					<li>
+						The only nudges are pairing and inbound Stremio activity. A change made only in
+						Marquee has no event on this side of the wire to hang a nudge on, so it reaches
+						Stremio on the next inbound event or on the daily floor.
 					</li>
 					<li>
 						The sweeper that would fix a dead alarm is deliberately skipped: enumerating every

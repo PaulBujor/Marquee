@@ -1,0 +1,223 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { BridgeRecord } from './bridges';
+import { HandleRoom, readSnapshot, writeSnapshot } from './handle-room';
+import { BACKOFF_BASE_MS, DAILY_FLOOR_MS, NUDGE_MS } from './pass-schedule';
+import type { Snapshot } from './reconcile';
+import { cinemetaApi } from './testing/cinemeta';
+import { memoryKv } from './testing/kv';
+import { libraryItem, stremioAccountApi, watchedBitfield } from './testing/stremio';
+
+const HANDLE = 'sbr_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGH';
+const SERIES = 'tt0944947';
+const KEYS = [`${SERIES}:1:1`, `${SERIES}:1:2`];
+
+const API = 'https://api.strem.io/api';
+const CATALOGUE = 'https://v3-cinemeta.strem.io';
+const MARQUEE = 'https://marquee.paulbujor.net';
+
+/** The slice of `DurableObjectStorage` the room uses, over two maps. */
+function fakeStorage() {
+	const values = new Map<string, unknown>();
+	const alarms: number[] = [];
+
+	const storage = {
+		get: async (key: string | string[]) =>
+			Array.isArray(key)
+				? new Map(key.filter((one) => values.has(one)).map((one) => [one, values.get(one)]))
+				: values.get(key),
+		put: async (key: string, value: unknown) => {
+			values.set(key, value);
+		},
+		delete: async (key: string | string[]) => {
+			for (const one of Array.isArray(key) ? key : [key]) values.delete(one);
+		},
+		getAlarm: async () => alarms.at(-1) ?? null,
+		setAlarm: async (at: number) => {
+			alarms.push(at);
+		}
+	};
+
+	// SAFETY: the room reaches only the members above; the rest of DurableObjectStorage is unused.
+	return { storage, values, armed: () => alarms.at(-1) ?? null } as unknown as {
+		storage: DurableObjectStorage;
+		values: Map<string, unknown>;
+		armed: () => number | null;
+	};
+}
+
+const record: BridgeRecord = {
+	marqueeToken: 'mqr_test',
+	stremioAuthKey: 'marquee-test-auth-key',
+	marqueeUrl: MARQUEE,
+	createdAt: '2024-01-01T00:00:00.000Z'
+};
+
+/** The three upstreams the pass calls, routed by URL — the room reaches them through `fetch`. */
+function upstreams(options: { onCall?: (call: number) => Promise<void> | void } = {}) {
+	const account = stremioAccountApi({
+		authKey: record.stremioAuthKey,
+		items: [
+			{
+				...libraryItem({ _id: SERIES, name: 'Breaking Bad', type: 'series' }),
+				state: {
+					...libraryItem().state,
+					video_id: KEYS[0],
+					watched: watchedBitfield(KEYS).encode([KEYS[0]])
+				}
+			}
+		]
+	});
+	const catalogue = cinemetaApi({ series: { [SERIES]: KEYS } });
+	let calls = 0;
+
+	const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+		calls += 1;
+		await options.onCall?.(calls);
+
+		const url = new URL(input instanceof Request ? input.url : String(input));
+		if (url.origin === new URL(API).origin) return account.fetch(input, init);
+		if (url.origin === new URL(CATALOGUE).origin) return catalogue.fetch(input);
+
+		if (url.pathname !== '/api/v1/library') return new Response('Not found', { status: 404 });
+
+		return init?.method === 'POST'
+			? Response.json({ applied: 1, unchanged: 0, failed: [] })
+			: Response.json({ entries: [], nextCursor: null });
+	};
+
+	return fetchImpl;
+}
+
+/** A room over in-memory storage, paired or not. */
+function room(
+	options: { bridge?: BridgeRecord | null; storage?: ReturnType<typeof fakeStorage> } = {}
+) {
+	const fake = options.storage ?? fakeStorage();
+	const bridge = options.bridge === undefined ? record : options.bridge;
+
+	const env = {
+		BRIDGES: memoryKv(bridge ? { [`handle:${HANDLE}`]: JSON.stringify(bridge) } : {}),
+		STREMIO_API_URL: API,
+		MARQUEE_API_URL: MARQUEE
+	} as unknown as Env;
+
+	// SAFETY: the room reaches `id.name` and `storage`, which is what this carries.
+	const ctx = { id: { name: HANDLE }, storage: fake.storage } as unknown as DurableObjectState;
+
+	return { room: new HandleRoom(ctx, env), ...fake };
+}
+
+afterEach(() => {
+	vi.unstubAllGlobals();
+});
+
+describe('the alarm', () => {
+	// Firing consumes the alarm, so an invocation killed mid-pass would leave the handle with none:
+	// nothing else re-arms a room that only Marquee-side changes ever need.
+	it('is armed before the pass touches the network', async () => {
+		const startedAt = Date.now();
+		const seen: (number | null)[] = [];
+		const { room: handle, armed } = room();
+		vi.stubGlobal('fetch', upstreams({ onCall: () => void seen.push(armed()) }));
+
+		await handle.alarm();
+
+		expect(seen.length).toBeGreaterThan(0);
+		for (const at of seen) expect(at).toBeGreaterThanOrEqual(startedAt + BACKOFF_BASE_MS - 1_000);
+	});
+});
+
+describe('the re-arm', () => {
+	it('schedules the daily floor after a successful pass', async () => {
+		const { room: handle, armed } = room();
+		vi.stubGlobal('fetch', upstreams());
+
+		await handle.alarm();
+
+		expect(armed()).toBeGreaterThanOrEqual(Date.now() + DAILY_FLOOR_MS - 1_000);
+	});
+
+	// A nudge that lands during a pass is the echo of the very change that prompted it; pushing it
+	// out to the daily floor would leave that change waiting a day.
+	it('keeps a nudge that arrived while the pass was running', async () => {
+		const { room: handle, armed, values } = room();
+		vi.stubGlobal(
+			'fetch',
+			upstreams({
+				onCall: async (call) => {
+					if (call === 1) await handle.nudge();
+				}
+			})
+		);
+
+		await handle.alarm();
+
+		expect(armed()).toBeLessThanOrEqual(Date.now() + NUDGE_MS + 1_000);
+		expect(values.has('status')).toBe(true);
+	});
+});
+
+describe('what a pass records', () => {
+	// Skipping is not a pass that found nothing to do: the status has to say the handle is idle.
+	it('records a skip for a handle that was never paired', async () => {
+		const { room: handle, values } = room({ bridge: null });
+
+		await handle.alarm();
+
+		// Not a failure — there is nothing to retry — but the skip is the log's to report, because a
+		// zero-count pass is otherwise indistinguishable from a pass that found nothing to do.
+		expect(values.get('status')).toMatchObject({ consecutiveFailures: 0, lastError: null });
+	});
+
+	// A rejected token never heals by being retried, so the room keeps re-arming but does no work —
+	// and that is not something to report as a healthy pass.
+	it('does not reconcile a handle whose token Marquee already rejected', async () => {
+		const fetch = vi.fn(upstreams());
+		const { room: handle } = room({
+			bridge: { ...record, authFailedAt: '2024-02-01T00:00:00.000Z' }
+		});
+		vi.stubGlobal('fetch', fetch);
+
+		await handle.alarm();
+
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	it('survives a Stremio refusal, records it, and backs off', async () => {
+		const { room: handle, values, armed } = room();
+		vi.stubGlobal('fetch', () => Promise.resolve(new Response('Not found', { status: 500 })));
+
+		await handle.alarm();
+
+		expect(values.get('status')).toMatchObject({ consecutiveFailures: 1 });
+		expect(armed()).toBeLessThanOrEqual(Date.now() + BACKOFF_BASE_MS + 1_000);
+	});
+});
+
+describe('the status route', () => {
+	it('answers the stored status, and nothing else', async () => {
+		const { room: handle } = room();
+
+		const status = await handle.fetch(new Request(`https://bridge.test/status`));
+		const elsewhere = await handle.fetch(new Request(`https://bridge.test/other`));
+
+		expect(await status.json()).toMatchObject({ lastCounts: null, consecutiveFailures: 0 });
+		expect(elsewhere.status).toBe(404);
+	});
+});
+
+describe('the snapshot', () => {
+	it('round-trips the agreement it is given', async () => {
+		const { storage, values } = fakeStorage();
+		const snapshot: Snapshot = { [SERIES]: { removed: false, watched: [KEYS[0]] } };
+
+		await writeSnapshot(storage, snapshot);
+
+		expect(await readSnapshot(storage)).toEqual(snapshot);
+		expect(values.has('snapshot')).toBe(true);
+	});
+
+	it('reads a handle that has never recorded one as empty', async () => {
+		expect(await readSnapshot(fakeStorage().storage)).toEqual({});
+	});
+});
