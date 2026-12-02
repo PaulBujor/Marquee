@@ -358,7 +358,7 @@ function readWatched(serialized: string | undefined, keys: string[]): WatchedRea
 }
 
 /** Same tombstone flag and same watched set. Order is the catalogue's, so compare as sets. */
-function agrees(a: SnapshotItem, b: SnapshotItem): boolean {
+export function agrees(a: SnapshotItem, b: SnapshotItem): boolean {
 	if (a.removed !== b.removed || a.watched.length !== b.watched.length) return false;
 	const set = new Set(a.watched);
 	return b.watched.every((key) => set.has(key));

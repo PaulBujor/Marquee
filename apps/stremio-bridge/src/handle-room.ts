@@ -22,7 +22,7 @@ import { DurableObject } from 'cloudflare:workers';
 import { markAuthFailed, readBridge, shortHandle, type BridgeRecord } from './bridges';
 import { CINEMETA_API_URL } from './cinemeta';
 import { type MarqueeClient, MarqueeError, isDeadToken, readSyncState } from './marquee';
-import { type OrderingStore, type PassResult, reconcilePass } from './pass';
+import { type OrderingStore, type PassResult, type StremioIndexStore, reconcilePass } from './pass';
 import {
 	BACKOFF_BASE_MS,
 	NUDGE_MS,
@@ -36,9 +36,18 @@ import {
 	type BlockReason
 } from './pass-schedule';
 import type { Snapshot } from './reconcile';
+import {
+	STREMIO_INDEX_VERSION,
+	type StremioIndex,
+	type StremioIndexRecord,
+	readIndexRecord
+} from './stremio-index';
 
 const STATUS_KEY = 'status';
 const SNAPSHOT_KEY = 'snapshot';
+
+/** Stremio's side as the last pass read it: what a delta compares the meta index against. */
+const STREMIO_INDEX_KEY = 'stremio-index';
 
 /** The watermark the last pass planned against, which is what makes a probe able to answer at all. */
 const SEQUENCE_KEY = 'sequence';
@@ -221,6 +230,7 @@ export class HandleRoom extends DurableObject<Env> {
 		const result = await reconcilePass({
 			snapshot: await readSnapshot(this.ctx.storage),
 			orderings: orderingStore(this.ctx.storage),
+			stremioIndex: stremioIndexStore(this.ctx.storage),
 			stremio: { stremioApi: this.env.STREMIO_API_URL, authKey: bridge.stremioAuthKey },
 			cinemeta: { cinemetaApi: CINEMETA_API_URL },
 			marquee: { fetcher: this.env.MARQUEE, token: bridge.marqueeToken },
@@ -254,6 +264,28 @@ export async function readSnapshot(storage: DurableObjectStorage): Promise<Snaps
 
 export async function writeSnapshot(storage: DurableObjectStorage, items: Snapshot): Promise<void> {
 	await storage.put(SNAPSHOT_KEY, { version: SNAPSHOT_VERSION, items } satisfies SnapshotRecord);
+}
+
+/**
+ * The map a delta is computed against — a sibling of the snapshot, but written from what the pass
+ * read rather than from what it agreed.
+ *
+ * shortcut: one value for the whole library, like the snapshot, so a large enough library approaches
+ * the per-value ceiling; sharding it per item would make a pass a multi-get before it can decide
+ * anything. Only a full pull (unparseable, or a version bump) ever rewrites all of it.
+ */
+function stremioIndexStore(storage: DurableObjectStorage): StremioIndexStore {
+	return {
+		async read() {
+			return readIndexRecord(await storage.get<unknown>(STREMIO_INDEX_KEY));
+		},
+		async write(items: StremioIndex) {
+			await storage.put(STREMIO_INDEX_KEY, {
+				version: STREMIO_INDEX_VERSION,
+				items
+			} satisfies StremioIndexRecord);
+		}
+	};
 }
 
 /** The catalogue orderings this handle has already looked up, which is what bounds Cinemeta. */

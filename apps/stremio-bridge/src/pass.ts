@@ -24,6 +24,7 @@ import {
 	datastoreMeta,
 	datastorePut
 } from './stremio';
+import { type StremioIndex, changedIds, stremioSide } from './stremio-index';
 import { encode } from './watched-field';
 
 /**
@@ -56,6 +57,16 @@ const PLAN_SAMPLE_MAX = 5;
  */
 export const CONFLICT_SAMPLE_MAX = 10;
 
+/**
+ * Stremio's side as the last pass read it: what a delta is computed against, and what the merge is
+ * given for every item this pass did not fetch.
+ */
+export interface StremioIndexStore {
+	/** The map the last pass recorded, or `null` when it cannot be trusted — a full pull. */
+	read(): Promise<StremioIndex | null>;
+	write(index: StremioIndex): Promise<void>;
+}
+
 /** Where a pass keeps the series orderings it has already looked up. */
 export interface OrderingStore {
 	/** The orderings already known for these series ids. An id with no entry is looked up. */
@@ -69,6 +80,7 @@ export interface OrderingStore {
 export interface PassInput {
 	snapshot: Snapshot;
 	orderings: OrderingStore;
+	stremioIndex: StremioIndexStore;
 	stremio: StremioClient;
 	cinemeta: CinemetaClient;
 	marquee: MarqueeClient;
@@ -97,19 +109,29 @@ export interface PassResult {
 }
 
 export async function reconcilePass(input: PassInput): Promise<PassResult> {
-	// The whole change index, `[[id, mtime], …]`: one entry per stored item.
-	// shortcut: nothing acts on it yet — a pass reads the whole library, because the merge compares
-	// state rather than events. It is the eventual delta channel: switch when a pass has to skip
-	// titles to stay inside its subrequest budget (a library of hundreds of titles), where asking
-	// only for the ids whose `mtime` moved is the difference between one read and five.
-	await datastoreMeta(input.stremio, { all: true });
-
-	const items = await datastoreGet(input.stremio);
 	const adapted = adaptEntries(await listLibrary(input.marquee));
 
-	const known = await input.orderings.read(seriesIds(items));
+	// The change index, `[[id, mtime], …]`: one entry per stored item. Compared with the map the last
+	// pass recorded, it names the items that moved; the map itself supplies the rest of Stremio's side,
+	// so a settled library costs one call where a pass used to read every title.
+	const meta = await datastoreMeta(input.stremio);
+	const previous = await input.stremioIndex.read();
+	const ids = previous === null ? null : changedIds(previous, meta, adapted.titles, input.snapshot);
+
+	const items =
+		ids === null
+			? await datastoreGet(input.stremio)
+			: ids.length > 0
+				? await datastoreGet(input.stremio, { ids })
+				: [];
+	const side = stremioSide(ids === null ? null : previous, meta, items);
+	console.log(
+		ids === null ? '[pass] read the whole library' : `[pass] read ${ids.length} changed item(s)`
+	);
+
+	const known = await input.orderings.read(seriesIds(side.items));
 	const fetched = new Map<string, string[]>();
-	for (const id of orderingsToFetch(items, known)) {
+	for (const id of orderingsToFetch(side.items, known)) {
 		const keys = await videoKeys(input.cinemeta, id);
 		// A lookup that found nothing is remembered as an empty ordering rather than retried every
 		// pass: Cinemeta does not carry every show, and a library with enough of them would spend the
@@ -120,7 +142,7 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 
 	const plan = planReconcile({
 		entries: adapted.titles,
-		items,
+		items: side.items,
 		snapshot: input.snapshot,
 		videoKeys: Object.fromEntries([...known, ...fetched]),
 		maxWrites: WRITES_MAX
@@ -133,6 +155,12 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 		fetched,
 		CATALOGUE_LOOKUPS_MAX - fetched.size
 	);
+
+	// The map records what this pass *read*, not what it agreed, so it is recorded even by a dry run and
+	// before the writes this pass may not finish: a pass that fails after this leaves the next one
+	// re-reading only what moved since. It cannot make a later pass skip a write the way a recorded
+	// agreement would, because a title Marquee has moved is still read by id.
+	await input.stremioIndex.write(side.index);
 
 	if (input.dryRun) return dryRun(plan, creates, adapted.skipped);
 
@@ -276,7 +304,7 @@ function createItem(title: MarqueeTitle, meta: CinemetaMeta, keys: string[]): Cr
 
 /**
  * A plan nobody applied: the counts it planned, the sample of it, and no agreement to record. It
- * returns before the orderings are written too — a dry run reads, and leaves every key as it was.
+ * returns before the orderings are written too — a dry run writes nothing it decided from.
  */
 function dryRun(
 	plan: ReconcilePlan,

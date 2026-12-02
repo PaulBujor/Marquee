@@ -89,23 +89,33 @@ export class StremioError extends Error {
 }
 
 /**
- * The collection's change index. `all` asks for every entry rather than a window, which is what a
- * reader that compares whole state needs; pairing only has to prove the key, so it leaves it off.
+ * The collection's change index, one entry per stored item.
+ *
+ * Sent with no options on purpose: `all` is not "every entry" here, it makes Stremio answer with the
+ * whole collection instead of the index — measured, not inferred — so a reader that sends it gets
+ * library items typed as `MetaEntry`. The index is already every entry.
  */
-export async function datastoreMeta(
-	client: StremioClient,
-	options: { all?: true } = {}
-): Promise<MetaEntry[]> {
-	const result = await call(client, 'datastoreMeta', options.all ? { all: true } : {});
+export async function datastoreMeta(client: StremioClient): Promise<MetaEntry[]> {
+	const result = await call(client, 'datastoreMeta', {});
 
 	// A 200 whose `result` is not an array is an upstream we do not understand, not an empty index.
 	if (!Array.isArray(result)) throw new StremioError(-1, 'Stremio answered without an index');
 	return result as MetaEntry[];
 }
 
-/** The whole library. Every field is read through `reconcile`'s narrowed view, which validates what it uses. */
-export async function datastoreGet(client: StremioClient): Promise<LibraryItem[]> {
-	const result = await call(client, 'datastoreGet', { all: true });
+/**
+ * The whole library, or just `ids`. Every field is read through `reconcile`'s narrowed view, which
+ * validates what it uses, and an id Stremio no longer holds is simply not in the answer.
+ */
+export async function datastoreGet(
+	client: StremioClient,
+	options: { ids?: string[] } = {}
+): Promise<LibraryItem[]> {
+	const result = await call(
+		client,
+		'datastoreGet',
+		options.ids ? { ids: options.ids } : { all: true }
+	);
 
 	if (!Array.isArray(result)) throw new StremioError(-1, 'Stremio answered without a library');
 	return result as LibraryItem[];
