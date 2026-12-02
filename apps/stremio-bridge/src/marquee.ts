@@ -28,7 +28,7 @@ const EPISODES_MAX = 500;
  * pass's subrequest budget (see `pass.ts`), not a free ceiling: at 100 entries a page this is 2,000
  * titles, and every page past that budget is one the pass cannot also spend on its writes.
  */
-const PAGES_MAX = 20;
+export const PAGES_MAX = 20;
 
 /** How much of a refusal's `detail` travels: enough to name the item, too little to be a payload. */
 const DETAIL_MAX = 200;

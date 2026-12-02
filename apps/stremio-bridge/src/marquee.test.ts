@@ -3,6 +3,7 @@ import {
 	applyCommands,
 	listLibrary,
 	MarqueeError,
+	PAGES_MAX,
 	readSyncState,
 	type LibraryEntry,
 	type MarqueeClient
@@ -234,6 +235,60 @@ describe('listLibrary', () => {
 
 		expect(publicFetch).not.toHaveBeenCalled();
 		expect(calls.map(({ url }) => url)).toEqual([LIBRARY]);
+	});
+
+	it('concatenates three pages in the order the cursors name', async () => {
+		const { fetcher, calls } = stubBinding({
+			[LIBRARY]: () => page([entry('a'), entry('b')], 'p2'),
+			[`${LIBRARY}?cursor=p2`]: () => page([entry('c'), entry('d')], 'p3'),
+			[`${LIBRARY}?cursor=p3`]: () => page([entry('e')], null)
+		});
+
+		const entries = await listLibrary(client(fetcher));
+
+		expect(entries.map((e) => e.tracking.mediaId)).toEqual(['a', 'b', 'c', 'd', 'e']);
+		expect(calls.map((c) => c.url)).toEqual([
+			LIBRARY,
+			`${LIBRARY}?cursor=p2`,
+			`${LIBRARY}?cursor=p3`
+		]);
+	});
+
+	// A cursor is the receiver's to mint, so the client forwards the exact string it was handed rather
+	// than assuming it is a number — including characters a query string would give meaning to.
+	it('forwards an opaque cursor unchanged', async () => {
+		const cursor = 'tt0944947+2024-01-01T00:00:00Z/==';
+		const query = new URLSearchParams({ cursor }).toString();
+		const { fetcher, calls } = stubBinding({
+			[LIBRARY]: () => page([entry('a')], cursor),
+			[`${LIBRARY}?${query}`]: () => page([entry('b')], null)
+		});
+
+		expect(await listLibrary(client(fetcher))).toHaveLength(2);
+		expect(new URL(calls[1]?.url ?? '').searchParams.get('cursor')).toBe(cursor);
+	});
+
+	// The ceiling is where a real library meets it: at the endpoint's 100-entry default page, a full
+	// `PAGES_MAX` walk is 2,000 titles — the largest library one pass can read, for 20 subrequests.
+	it('reads a 2,000-title library in exactly the page ceiling', async () => {
+		const routes: Record<string, () => Response> = {};
+		for (let p = 0; p < PAGES_MAX; p += 1) {
+			const entries = Array.from({ length: 100 }, (_, i) => entry(`p${p}-${i}`));
+			routes[p === 0 ? LIBRARY : `${LIBRARY}?cursor=p${p}`] = () =>
+				page(entries, p + 1 < PAGES_MAX ? `p${p + 1}` : null);
+		}
+		const { fetcher, calls } = stubBinding(routes);
+
+		const entries = await listLibrary(client(fetcher));
+
+		expect(entries).toHaveLength(PAGES_MAX * 100);
+		expect(entries[0]?.tracking.mediaId).toBe('p0-0');
+		expect(entries.at(-1)?.tracking.mediaId).toBe(`p${PAGES_MAX - 1}-99`);
+		expect(calls).toHaveLength(PAGES_MAX);
+		// The page size is the receiver's default: the client names a cursor and nothing else.
+		expect([...new URL(calls[0]?.url ?? '').searchParams.keys()]).toEqual([]);
+		for (const { url } of calls.slice(1))
+			expect([...new URL(url).searchParams.keys()]).toEqual(['cursor']);
 	});
 
 	it.each([401, 403, 429, 500, 503])('throws a typed error for %i', async (status) => {

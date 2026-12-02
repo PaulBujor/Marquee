@@ -30,9 +30,13 @@ import { encode } from './watched-field';
 /**
  * A pass shares one invocation's subrequest ceiling — 50 on the Free plan — between two account
  * calls, every Marquee page, the catalogue lookups and the write batches. It is one budget, so the
- * caps below are the terms of a single sum (2 + 20 pages + 10 lookups + 15 put chunks + 2 command
- * batches = 49), not five independent limits: going over it does not fail cleanly, it throws
- * part-way through the writes with some of them already applied.
+ * caps below are the terms of a single sum, not five independent limits: going over it does not fail
+ * cleanly, it throws part-way through the writes with some of them already applied.
+ *
+ * `pass-scale.test.ts` measures one alarm's worst: a probe, then 2 account calls + 20 pages + 10
+ * lookups + 15 put chunks — 48 of the 50. A command batch draws on the same `WRITES_MAX` a put does,
+ * so the two can never both be at their own ceiling (750 puts is 15 chunks and no batch, 750 commands
+ * is 2 batches and no chunk), which is what keeps the sum under the ceiling.
  */
 
 /**
@@ -248,6 +252,10 @@ async function createItems(
 		lookups += 1;
 
 		if (!meta) {
+			// shortcut: the 404 is not remembered, so these titles spend the whole ceiling again every pass
+			// and starve every create behind them. Revisit when a create backlog stalls — the orderings
+			// store already keeps an empty ordering as "asked and answered", which is the memory this has
+			// none of. Until then `CATALOGUE_LOOKUPS_MAX` such titles are a permanent ceiling on creates.
 			outcome.notOnPlatform += 1;
 			continue;
 		}
