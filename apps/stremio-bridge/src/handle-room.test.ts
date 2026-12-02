@@ -520,10 +520,11 @@ describe('a dry run', () => {
 			calls.some(({ url, method }) => url.endsWith('/api/v1/library') && method === 'POST')
 		).toBe(false);
 		// The one that matters: recording agreement for writes that never went out would make the next
-		// real pass believe they had been made. The map of what was read is left as it was for the same
-		// reason — a dry run records nothing at all.
+		// real pass believe they had been made.
 		expect(values.has('snapshot')).toBe(false);
-		expect(values.has('stremio-index')).toBe(false);
+		// The map of what was read is not an agreement, so it is recorded — and a preview dry run is how
+		// the delta channel gets exercised at all.
+		expect(values.has('stremio-index')).toBe(true);
 	});
 
 	it('records the plan it would have applied', async () => {

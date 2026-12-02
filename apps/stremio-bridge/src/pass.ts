@@ -156,11 +156,13 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 		CATALOGUE_LOOKUPS_MAX - fetched.size
 	);
 
-	if (input.dryRun) return dryRun(plan, creates, adapted.skipped);
-
-	// The map records what this pass *read*, so it is written before the writes it may not finish: a
-	// pass that fails after this leaves the next one re-reading only what moved since.
+	// The map records what this pass *read*, not what it agreed, so it is recorded even by a dry run and
+	// before the writes this pass may not finish: a pass that fails after this leaves the next one
+	// re-reading only what moved since. It cannot make a later pass skip a write the way a recorded
+	// agreement would, because a title Marquee has moved is still read by id.
 	await input.stremioIndex.write(side.index);
+
+	if (input.dryRun) return dryRun(plan, creates, adapted.skipped);
 
 	await datastorePut(input.stremio, [...plan.puts, ...creates.created.map(({ item }) => item)]);
 	const commands = await applyCommands(input.marquee, plan.commands);
@@ -302,7 +304,7 @@ function createItem(title: MarqueeTitle, meta: CinemetaMeta, keys: string[]): Cr
 
 /**
  * A plan nobody applied: the counts it planned, the sample of it, and no agreement to record. It
- * returns before the orderings are written too — a dry run reads, and leaves every key as it was.
+ * returns before the orderings are written too — a dry run writes nothing it decided from.
  */
 function dryRun(
 	plan: ReconcilePlan,
