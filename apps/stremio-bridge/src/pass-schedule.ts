@@ -22,23 +22,34 @@ export const BACKOFF_BASE_MS = 60_000;
 export const BACKOFF_MAX_MS = 6 * 60 * 60 * 1000;
 
 /**
- * How long after a successful pass the alarm re-arms anyway. Outbound work has no event to rely on,
- * so without this a lost or throttled alarm would leave a handle stuck forever; with it, the worst
- * case is a handle that is a day stale — and its status record says so.
+ * How long after a pass the alarm re-arms, and how often a handle with nothing owed is looked at.
+ *
+ * Outbound work has no event to rely on, so a room has to ask; the question it asks is Marquee's
+ * event watermark, which costs one small read. That is what lets the interval be minutes rather than
+ * the day a full reconcile would have to cost — a change made in Marquee is picked up a probe later.
  */
-export const DAILY_FLOOR_MS = 24 * 60 * 60 * 1000;
+export const PROBE_INTERVAL_MS = 2 * 60 * 1000;
 
-/** Grows from `BACKOFF_BASE_MS` while passes keep failing, then falls back to the daily floor. */
+/** Grows from `BACKOFF_BASE_MS` while runs keep failing, then falls back to the probe interval. */
 export function rearmDelayMs(consecutiveFailures: number): number {
-	if (consecutiveFailures <= 0) return DAILY_FLOOR_MS;
+	if (consecutiveFailures <= 0) return PROBE_INTERVAL_MS;
 
 	// 2 ** 1000 is Infinity, and `Math.min` sends that to the ceiling rather than past it.
 	return Math.min(BACKOFF_BASE_MS * 2 ** (consecutiveFailures - 1), BACKOFF_MAX_MS);
 }
 
 /**
+ * Whether an alarm owes a pass: a nudge always does (a change made in Stremio never moves Marquee's
+ * own watermark), otherwise only when Marquee's sequence has moved since the last pass planned.
+ * `planned` is absent on a handle that has never run one, which is a pass owed by definition.
+ */
+export function passOwed(forced: boolean, planned: number | undefined, sequence: number): boolean {
+	return forced || planned !== sequence;
+}
+
+/**
  * The alarm a nudge asks for. An alarm already inside the window is kept rather than pushed out, so
- * a stream of events cannot postpone the pass forever; an alarm beyond it — the daily floor — is
+ * a stream of events cannot postpone the pass forever; an alarm beyond it — the probe interval — is
  * pulled in, because a nudge is fresher news than the schedule. A timestamp in the past means the
  * pass is due now, and is kept as it is.
  */
@@ -103,6 +114,11 @@ export type BlockReason = 'auth-failed';
 export interface RoomStatus {
 	version: number;
 	lastRunAt: string | null;
+	/**
+	 * When Marquee was last asked whether anything had changed — a value that moves while nothing
+	 * else does, so a quiet handle is visibly alive rather than indistinguishable from a dead one.
+	 */
+	lastProbeAt: string | null;
 	lastAppliedAt: string | null;
 	/** The last run's counts, or null for a handle that has never completed one. */
 	lastCounts: PassCounts | null;
@@ -127,6 +143,7 @@ export function statusFrom(stored: unknown): RoomStatus {
 	return {
 		version: STATUS_VERSION,
 		lastRunAt: text(value.lastRunAt),
+		lastProbeAt: text(value.lastProbeAt),
 		lastAppliedAt: text(value.lastAppliedAt),
 		lastCounts: countsFrom(value.lastCounts),
 		lastPlan: planFrom(value.lastPlan),
@@ -157,6 +174,15 @@ export function redactError(error: string | null): string | null {
 		.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[url]')
 		.replace(/\b(Bearer|Basic)\s+\S+/gi, '[credential]')
 		.slice(0, MAX_ERROR_LENGTH);
+}
+
+/**
+ * The status after a probe that found nothing to reconcile with. Only the probe time moves: no pass
+ * ran, so `lastRunAt`, the counts and the failure record stay as the last real run left them — and
+ * a stale error is not cleared by a read that proves nothing about the pass that failed.
+ */
+export function afterProbe(previous: RoomStatus, probedAt: string): RoomStatus {
+	return { ...previous, version: STATUS_VERSION, lastProbeAt: probedAt };
 }
 
 /**

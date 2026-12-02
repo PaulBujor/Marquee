@@ -4,8 +4,8 @@ import { readBridge } from './bridges';
 import { HandleRoom, readSnapshot, writeSnapshot } from './handle-room';
 import {
 	BACKOFF_BASE_MS,
-	DAILY_FLOOR_MS,
 	NUDGE_MS,
+	PROBE_INTERVAL_MS,
 	ZERO_COUNTS,
 	type RoomStatus
 } from './pass-schedule';
@@ -69,7 +69,12 @@ const record: BridgeRecord = {
  * Cinemeta through `fetch`. Both come from here, so a call cannot slip out whichever way it goes.
  */
 function upstreams(
-	options: { items?: LibraryItem[]; onCall?: (call: number) => Promise<void> | void } = {}
+	options: {
+		items?: LibraryItem[];
+		onCall?: (call: number) => Promise<void> | void;
+		/** Marquee's watermark. A test moves `value` to prove a probe turns into a pass. */
+		sequence?: { value: number };
+	} = {}
 ) {
 	const account = stremioAccountApi({
 		authKey: record.stremioAuthKey,
@@ -85,6 +90,9 @@ function upstreams(
 		]
 	});
 	const catalogue = cinemetaApi({ series: { [SERIES]: KEYS } });
+	const sequence = options.sequence ?? { value: 0 };
+	/** What was asked of Marquee, so "the probe happened but no pass did" is asserted, not assumed. */
+	const asked: { path: string; method: string }[] = [];
 	let calls = 0;
 
 	const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -95,14 +103,30 @@ function upstreams(
 		if (url.origin === new URL(API).origin) return account.fetch(input, init);
 		if (url.origin === new URL(CATALOGUE).origin) return catalogue.fetch(input);
 
+		const method = init?.method ?? 'GET';
+		if (url.pathname === '/api/v1/sync-state') {
+			asked.push({ path: url.pathname, method });
+			return Response.json({ sequence: sequence.value });
+		}
 		if (url.pathname !== '/api/v1/library') return new Response('Not found', { status: 404 });
 
-		return init?.method === 'POST'
+		asked.push({ path: url.pathname, method });
+
+		return method === 'POST'
 			? Response.json({ applied: 1, unchanged: 0, failed: [] })
 			: Response.json({ entries: [], nextCursor: null });
 	};
 
-	return { fetch: fetchImpl, marquee: { fetch: fetchImpl } as unknown as Fetcher };
+	return {
+		fetch: fetchImpl,
+		marquee: { fetch: fetchImpl } as unknown as Fetcher,
+		account,
+		catalogue,
+		sequence,
+		asked,
+		/** Every read of the library Stremio holds — the call a pass makes and a probe must not. */
+		datastoreReads: () => account.requests.filter((one) => /datastore(Get|Meta)$/.test(one.url))
+	};
 }
 
 /** A binding nothing should reach: a pass that calls it without being wired fails, rather than hangs. */
@@ -167,18 +191,18 @@ describe('the alarm', () => {
 });
 
 describe('the re-arm', () => {
-	it('schedules the daily floor after a successful pass', async () => {
+	it('schedules the probe interval after a successful pass', async () => {
 		const upstream = upstreams();
 		const { room: handle, armed } = room({ marquee: upstream.marquee });
 		vi.stubGlobal('fetch', upstream.fetch);
 
 		await handle.alarm();
 
-		expect(armed()).toBeGreaterThanOrEqual(Date.now() + DAILY_FLOOR_MS - 1_000);
+		expect(armed()).toBeGreaterThanOrEqual(Date.now() + PROBE_INTERVAL_MS - 1_000);
 	});
 
 	// A nudge that lands during a pass is the echo of the very change that prompted it; pushing it
-	// out to the daily floor would leave that change waiting a day.
+	// out to the probe interval would leave that change waiting for a probe.
 	it('keeps a nudge that arrived while the pass was running', async () => {
 		const upstream = upstreams({
 			onCall: async (call) => {
@@ -339,6 +363,136 @@ describe('what a pass records', () => {
 	});
 });
 
+describe('the probe', () => {
+	/** A room that has run its first pass, so a watermark has been planned against. */
+	async function settled(options: Parameters<typeof upstreams>[0] = {}) {
+		const upstream = upstreams(options);
+		const settledRoom = room({ marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await settledRoom.room.alarm();
+		// Only what the *next* alarm does is under test here.
+		upstream.asked.length = 0;
+		upstream.account.requests.length = 0;
+
+		return { ...settledRoom, upstream };
+	}
+
+	const libraryReads = (asked: { path: string; method: string }[]) =>
+		asked.filter((one) => one.path === '/api/v1/library');
+
+	// The cheap path, and the reason the interval can be minutes rather than a day: a settled handle
+	// costs one small read, and neither Stremio's library nor Marquee's is touched.
+	it('runs no pass when the sequence has not moved', async () => {
+		const { room: handle, upstream } = await settled();
+
+		await handle.alarm();
+
+		expect(upstream.asked).toEqual([{ path: '/api/v1/sync-state', method: 'GET' }]);
+		expect(upstream.datastoreReads()).toHaveLength(0);
+	});
+
+	it('re-arms on the probe interval after a probe that found nothing', async () => {
+		const { room: handle, armed, upstream } = await settled();
+
+		await handle.alarm();
+
+		expect(upstream.datastoreReads()).toHaveLength(0);
+		expect(armed()).toBeGreaterThanOrEqual(Date.now() + PROBE_INTERVAL_MS - 1_000);
+	});
+
+	// The lesson from the 403: a quiet handle and a dead one both do nothing, so the status has to
+	// carry the difference. A probe moves `lastProbeAt` and nothing else.
+	it('records when Marquee was asked, without counting a pass', async () => {
+		const { room: handle, upstream } = await settled();
+		const before = await statusOf(handle);
+
+		await handle.alarm();
+		const after = await statusOf(handle);
+
+		expect(upstream.datastoreReads()).toHaveLength(0);
+		expect(after.lastProbeAt).toEqual(expect.any(String));
+		expect(after.lastRunAt).toBe(before.lastRunAt);
+		expect(after.lastCounts).toEqual(before.lastCounts);
+	});
+
+	it('runs a full pass when the sequence moved, and records what it planned against', async () => {
+		const { room: handle, values, upstream } = await settled();
+		upstream.sequence.value = 7;
+
+		await handle.alarm();
+
+		expect(upstream.datastoreReads().length).toBeGreaterThan(0);
+		expect(libraryReads(upstream.asked).length).toBeGreaterThan(0);
+		expect(values.get('sequence')).toBe(7);
+		expect(await statusOf(handle)).toMatchObject({ lastCounts: { applied: 1 } });
+	});
+
+	// A changed watermark that the pass could not act on stays changed: the next probe tries again.
+	it('keeps the watermark when the pass fails', async () => {
+		const { room: handle, values, upstream } = await settled();
+		const before = values.get('sequence');
+		upstream.sequence.value = 9;
+		vi.stubGlobal('fetch', () => Promise.resolve(new Response('Not found', { status: 500 })));
+
+		await handle.alarm();
+
+		expect(values.get('sequence')).toBe(before);
+		expect(await statusOf(handle)).toMatchObject({ consecutiveFailures: 1 });
+	});
+
+	// A Stremio event never moves Marquee's watermark, so the probe would find nothing to do. The
+	// nudge is the stronger signal and has to win, even inside the probe window.
+	it('runs a pass on a nudge even though the sequence has not moved', async () => {
+		const { room: handle, upstream } = await settled();
+
+		await handle.nudge();
+		await handle.alarm();
+
+		expect(upstream.datastoreReads().length).toBeGreaterThan(0);
+		expect(libraryReads(upstream.asked).length).toBeGreaterThan(0);
+	});
+
+	// A probe that cannot reach Marquee is a transient, like any other answer that is not a 401.
+	it('backs off a probe that failed, without calling the token dead', async () => {
+		const marquee = vi.fn(
+			async () =>
+				new Response('blocked', {
+					status: 403,
+					headers: { 'cf-ray': '9ae3b0f2dae1e3a1-CDG', server: 'cloudflare' }
+				})
+		);
+		// The probe is the first thing an alarm does, so a broken binding fails it, not a pass.
+		const broken = room({ marquee: { fetch: marquee } as unknown as Fetcher });
+
+		await broken.room.alarm();
+
+		expect((await readBridge(broken.kv, HANDLE))?.authFailedAt).toBeUndefined();
+		expect(await statusOf(broken.room)).toMatchObject({
+			blocked: null,
+			consecutiveFailures: 1
+		});
+		// Still retried on the backoff, and on a schedule the probe interval does not shorten.
+		expect(broken.armed()).toBeLessThanOrEqual(Date.now() + BACKOFF_BASE_MS + 1_000);
+
+		await broken.room.alarm();
+		expect(await statusOf(broken.room)).toMatchObject({ consecutiveFailures: 2 });
+	});
+
+	// A rejected token never heals by being retried, and the probe answers 401 like the rest.
+	it('blocks the handle when the probe is answered 401', async () => {
+		const marquee = vi.fn(async () => new Response('nope', { status: 401 }));
+		const broken = room({ marquee: { fetch: marquee } as unknown as Fetcher });
+
+		await broken.room.alarm();
+
+		expect((await readBridge(broken.kv, HANDLE))?.authFailedAt).toEqual(expect.any(String));
+		await broken.room.alarm();
+		expect(await statusOf(broken.room)).toMatchObject({ blocked: 'auth-failed' });
+		expect(marquee).toHaveBeenCalledTimes(1);
+	});
+});
+
 describe('a dry run', () => {
 	/** Every request the room made, so "nothing was written" is asserted rather than assumed. */
 	function recording() {
@@ -395,14 +549,14 @@ describe('a dry run', () => {
 		});
 	});
 
-	it('re-arms on the daily floor, and shows the plan through the status route', async () => {
+	it('re-arms on the probe interval, and shows the plan through the status route', async () => {
 		const upstream = upstreams();
 		const { room: handle, armed } = room({ dryRun: '1', marquee: upstream.marquee });
 		vi.stubGlobal('fetch', upstream.fetch);
 
 		await handle.alarm();
 
-		expect(armed()).toBeGreaterThanOrEqual(Date.now() + DAILY_FLOOR_MS - 1_000);
+		expect(armed()).toBeGreaterThanOrEqual(Date.now() + PROBE_INTERVAL_MS - 1_000);
 
 		const status = await handle.fetch(new Request('https://bridge.test/status'));
 		expect(await status.json()).toMatchObject({ lastCounts: { applied: 1 } });

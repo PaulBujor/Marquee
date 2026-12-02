@@ -81,6 +81,24 @@ export interface MarqueeClient {
 }
 
 /**
+ * The caller's event watermark: what makes "nothing to reconcile" answerable for the price of one
+ * primary-key read. It moves only when the user's own events are applied, so an unchanged value is
+ * a settled handle rather than a stale one.
+ */
+export async function readSyncState(client: MarqueeClient): Promise<number> {
+	const answer = await request(client, {
+		url: new URL(`${MARQUEE_INTERNAL}/api/v1/sync-state`),
+		method: 'GET'
+	});
+
+	const sequence = (answer.body as { sequence?: unknown } | null)?.sequence;
+	if (typeof sequence !== 'number')
+		throw new MarqueeError(answer.status, 'Marquee answered without a sequence');
+
+	return sequence;
+}
+
+/**
  * One command in a batch: which title, and what about it changes. `Intent` already carries the
  * vocabulary, so the wire shape is that plus an address.
  */
