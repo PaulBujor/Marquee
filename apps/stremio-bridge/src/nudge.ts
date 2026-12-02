@@ -4,7 +4,7 @@ import type { HandleRoom } from './handle-room';
 /**
  * Nudges a handle's room, best effort by contract: the queue message that asked for it has already
  * been applied, and the pairing page has already stored its record, so a room that cannot be
- * reached must not fail either of them. The next nudge or the daily floor picks the pass up.
+ * reached must not fail either of them. The next nudge, or the next probe, picks the pass up.
  *
  * Its own module because `handle-room.ts` imports `cloudflare:workers`, which only workerd has.
  */

@@ -2,12 +2,14 @@ import { describe, expect, it } from 'vitest';
 import {
 	BACKOFF_BASE_MS,
 	BACKOFF_MAX_MS,
-	DAILY_FLOOR_MS,
+	PROBE_INTERVAL_MS,
 	NUDGE_MS,
 	STATUS_VERSION,
 	ZERO_COUNTS,
+	afterProbe,
 	afterRun,
 	coalescedAlarmAt,
+	passOwed,
 	rearmDelayMs,
 	statusFrom,
 	type PlanSample,
@@ -18,7 +20,7 @@ const NOW = 1_800_000_000_000;
 
 describe('rearmDelayMs', () => {
 	it.each([
-		[0, DAILY_FLOOR_MS],
+		[0, PROBE_INTERVAL_MS],
 		[1, BACKOFF_BASE_MS],
 		[2, BACKOFF_BASE_MS * 2],
 		[3, BACKOFF_BASE_MS * 4],
@@ -31,7 +33,7 @@ describe('rearmDelayMs', () => {
 
 	// A stored record cannot go negative, but a defaulted field must not accidentally mean backoff.
 	it('treats a negative count as a success', () => {
-		expect(rearmDelayMs(-1)).toBe(DAILY_FLOOR_MS);
+		expect(rearmDelayMs(-1)).toBe(PROBE_INTERVAL_MS);
 	});
 
 	it('grows strictly until it reaches the ceiling', () => {
@@ -54,9 +56,9 @@ describe('coalescedAlarmAt', () => {
 		// Already inside the window: kept, so a burst cannot postpone the pass past one window.
 		[NOW + 1_000, NOW],
 		[NOW + NUDGE_MS, NOW],
-		// Beyond it — the daily floor — pulled in: the nudge is fresher news than the schedule.
+		// Beyond it — the probe interval — pulled in: the nudge is fresher news than the schedule.
 		[NOW + NUDGE_MS + 1, NOW],
-		[NOW + DAILY_FLOOR_MS, NOW],
+		[NOW + PROBE_INTERVAL_MS, NOW],
 		// Due now: kept as it is, so an overdue alarm runs instead of being pushed back.
 		[NOW - 1, NOW]
 	])('given an alarm at %s, now %i asks for %i', (current, now) => {
@@ -66,15 +68,28 @@ describe('coalescedAlarmAt', () => {
 		expect(asked).toBe(expected);
 	});
 
-	// The idempotence that matters: the second nudge of a burst must not schedule another pass.
-	it('is a fixed point, so nudging twice in the window schedules one pass', () => {
-		const first = coalescedAlarmAt(null, NOW);
-		const second = coalescedAlarmAt(first, NOW + 5_000);
-		const third = coalescedAlarmAt(second, NOW + 20_000);
+	// The probe is the whole point of the schedule: a settled handle is looked at in minutes, so a
+	// change made in Marquee waits for a probe instead of for Stremio to nudge.
+	it('probes a settled handle within minutes', () => {
+		expect(PROBE_INTERVAL_MS).toBeLessThanOrEqual(5 * 60 * 1000);
+	});
+});
 
-		expect(second).toBe(first);
-		expect(third).toBe(first);
-		expect(third).toBeLessThan(NOW + NUDGE_MS * 3);
+describe('passOwed', () => {
+	it.each([
+		// Never planned against anything: a pass is owed by definition.
+		{ forced: false, planned: undefined, sequence: 0, owed: true },
+		// The cheap path, and the only case that is not a pass.
+		{ forced: false, planned: 0, sequence: 0, owed: false },
+		{ forced: false, planned: 41, sequence: 41, owed: false },
+		// Moved: something was written in Marquee, so there is work.
+		{ forced: false, planned: 41, sequence: 42, owed: true },
+		// A sequence never goes backwards, but a reset that did would still owe a pass.
+		{ forced: false, planned: 42, sequence: 41, owed: true },
+		// A nudge: a change made in Stremio, which moves no watermark at all.
+		{ forced: true, planned: 41, sequence: 41, owed: true }
+	])('owed=$owed when forced=$forced, planned=$planned, sequence=$sequence', (one) => {
+		expect(passOwed(one.forced, one.planned, one.sequence)).toBe(one.owed);
 	});
 });
 
@@ -83,6 +98,7 @@ describe('statusFrom', () => {
 		expect(statusFrom(undefined)).toEqual({
 			version: STATUS_VERSION,
 			lastRunAt: null,
+			lastProbeAt: null,
 			lastAppliedAt: null,
 			lastCounts: null,
 			lastPlan: null,
@@ -96,6 +112,7 @@ describe('statusFrom', () => {
 		const stored: RoomStatus = {
 			version: STATUS_VERSION,
 			lastRunAt: '2026-01-01T00:00:00ISO',
+			lastProbeAt: '2026-01-03T00:00:00ISO',
 			lastAppliedAt: '2026-01-02T00:00:00ISO',
 			lastCounts: { applied: 3, created: 1, conflicted: 1, skipped: 2 },
 			lastPlan: {
@@ -161,6 +178,7 @@ describe('statusFrom', () => {
 		expect(statusFrom(stored)).toEqual({
 			version: STATUS_VERSION,
 			lastRunAt: null,
+			lastProbeAt: null,
 			lastAppliedAt: null,
 			lastCounts: null,
 			lastPlan: null,
@@ -168,6 +186,31 @@ describe('statusFrom', () => {
 			lastError: null,
 			blocked: null
 		});
+	});
+});
+
+describe('afterProbe', () => {
+	// A probe that found nothing must not read as a pass that found nothing: no count, run time or
+	// error moves, and a stale error is not cleared by a read that says nothing about the pass that
+	// failed. `lastProbeAt` is the one field that does move — it is what makes a quiet handle look
+	// alive rather than parked.
+	it.each([
+		['a handle that has never run', statusFrom(undefined)],
+		[
+			'a handle behind a failure',
+			statusFrom({ consecutiveFailures: 3, lastError: 'stremio said no' })
+		],
+		['a blocked handle', statusFrom({ blocked: 'auth-failed' })],
+		[
+			'a handle that last applied something',
+			statusFrom({
+				lastRunAt: 'old',
+				lastAppliedAt: 'older',
+				lastCounts: { applied: 1, created: 0, conflicted: 0, skipped: 0 }
+			})
+		]
+	])('moves only the probe time on %s', (_, previous) => {
+		expect(afterProbe(previous, 'probed-at')).toEqual({ ...previous, lastProbeAt: 'probed-at' });
 	});
 });
 
@@ -181,6 +224,7 @@ describe('afterRun', () => {
 		expect(status).toEqual({
 			version: STATUS_VERSION,
 			lastRunAt: 'now-ish',
+			lastProbeAt: null,
 			lastAppliedAt: 'now-ish',
 			lastCounts: counts,
 			lastPlan: null,

@@ -3,6 +3,7 @@ import {
 	applyCommands,
 	listLibrary,
 	MarqueeError,
+	readSyncState,
 	type LibraryEntry,
 	type MarqueeClient
 } from './marquee';
@@ -46,6 +47,33 @@ const entry = (mediaId: string): LibraryEntry => ({
 
 const page = (entries: LibraryEntry[], nextCursor: string | null) =>
 	Response.json({ entries, nextCursor });
+
+const SYNC_STATE = 'https://marquee.internal/api/v1/sync-state';
+
+describe('readSyncState', () => {
+	it('reads the watermark through the binding, with the bearer token', async () => {
+		const { fetcher, calls } = stubBinding({ [SYNC_STATE]: () => Response.json({ sequence: 12 }) });
+
+		expect(await readSyncState(client(fetcher))).toBe(12);
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.init?.method).toBe('GET');
+		expect(new Headers(calls[0]?.init?.headers).get('authorization')).toBe(`Bearer ${TOKEN}`);
+	});
+
+	// A success without one would otherwise compare as "unchanged" against a missing watermark, which
+	// is the one answer that silently stops the bridge reconciling.
+	it.each([[{}], [{ sequence: '12' }], [null]])('refuses %o as a watermark', async (body) => {
+		const { fetcher } = stubBinding({ [SYNC_STATE]: () => Response.json(body) });
+
+		await expect(readSyncState(client(fetcher))).rejects.toThrow(MarqueeError);
+	});
+
+	it('carries the status of a refusal', async () => {
+		const { fetcher } = stubBinding({ [SYNC_STATE]: () => new Response('nope', { status: 401 }) });
+
+		await expect(readSyncState(client(fetcher))).rejects.toMatchObject({ status: 401 });
+	});
+});
 
 describe('listLibrary', () => {
 	it('walks the cursor to the end', async () => {
