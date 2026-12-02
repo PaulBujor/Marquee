@@ -25,6 +25,21 @@ describe('datastoreGet', () => {
 		]);
 	});
 
+	it('reads only the ids it is given, and answers nothing for an id Stremio lost', async () => {
+		const items = [libraryItem(), libraryItem({ _id: 'tt0944947', type: 'series' })];
+		const account = stremioAccountApi({ authKey: AUTH_KEY, items });
+
+		expect(await datastoreGet(client(account.fetch), { ids: ['tt0944947', 'tt0000000'] })).toEqual([
+			items[1]
+		]);
+		expect(account.requests).toEqual([
+			{
+				url: `${API}/datastoreGet`,
+				body: { authKey: AUTH_KEY, collection: 'libraryItem', ids: ['tt0944947', 'tt0000000'] }
+			}
+		]);
+	});
+
 	it('refuses a 200 whose envelope is not the shape it reads', async () => {
 		const fetchImpl = async () => Response.json({ result: { items: [] } });
 

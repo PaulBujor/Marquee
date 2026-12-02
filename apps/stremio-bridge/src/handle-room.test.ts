@@ -520,8 +520,10 @@ describe('a dry run', () => {
 			calls.some(({ url, method }) => url.endsWith('/api/v1/library') && method === 'POST')
 		).toBe(false);
 		// The one that matters: recording agreement for writes that never went out would make the next
-		// real pass believe they had been made.
+		// real pass believe they had been made. The map of what was read is left as it was for the same
+		// reason — a dry run records nothing at all.
 		expect(values.has('snapshot')).toBe(false);
+		expect(values.has('stremio-index')).toBe(false);
 	});
 
 	it('records the plan it would have applied', async () => {
@@ -586,6 +588,52 @@ describe('the status route', () => {
 
 		expect(await status.json()).toMatchObject({ lastCounts: null, consecutiveFailures: 0 });
 		expect(elsewhere.status).toBe(404);
+	});
+});
+
+describe('the change index', () => {
+	// The whole point of keeping it: the next pass asks Stremio what moved rather than reading the
+	// library, and the map it reads back is the one the pass before it wrote.
+	it('makes the next pass a delta, through storage', async () => {
+		const upstream = upstreams();
+		const { room: handle, values } = room({ marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await handle.alarm();
+		expect(values.has('stremio-index')).toBe(true);
+
+		// Only what the second pass does is under test here.
+		upstream.account.requests.length = 0;
+		await handle.nudge();
+		await handle.alarm();
+
+		expect(upstream.account.requests.map(({ url }) => url)).toEqual([`${API}/datastoreMeta`]);
+	});
+
+	// A map that cannot be read is a full pull: a delta computed against one would record agreement
+	// for every item it never fetched, and the next pass would skip them for ever.
+	it('reads the whole library when the stored map is not one it can read', async () => {
+		const upstream = upstreams();
+		const { room: handle, values } = room({ marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await handle.alarm();
+		values.set('stremio-index', { version: 1, items: 'nope' });
+
+		upstream.account.requests.length = 0;
+		await handle.nudge();
+		await handle.alarm();
+
+		expect(upstream.account.requests).toEqual([
+			{
+				url: `${API}/datastoreMeta`,
+				body: { authKey: record.stremioAuthKey, collection: 'libraryItem', all: true }
+			},
+			{
+				url: `${API}/datastoreGet`,
+				body: { authKey: record.stremioAuthKey, collection: 'libraryItem', all: true }
+			}
+		]);
 	});
 });
 

@@ -103,9 +103,19 @@ export async function datastoreMeta(
 	return result as MetaEntry[];
 }
 
-/** The whole library. Every field is read through `reconcile`'s narrowed view, which validates what it uses. */
-export async function datastoreGet(client: StremioClient): Promise<LibraryItem[]> {
-	const result = await call(client, 'datastoreGet', { all: true });
+/**
+ * The whole library, or just `ids`. Every field is read through `reconcile`'s narrowed view, which
+ * validates what it uses, and an id Stremio no longer holds is simply not in the answer.
+ */
+export async function datastoreGet(
+	client: StremioClient,
+	options: { ids?: string[] } = {}
+): Promise<LibraryItem[]> {
+	const result = await call(
+		client,
+		'datastoreGet',
+		options.ids ? { ids: options.ids } : { all: true }
+	);
 
 	if (!Array.isArray(result)) throw new StremioError(-1, 'Stremio answered without a library');
 	return result as LibraryItem[];

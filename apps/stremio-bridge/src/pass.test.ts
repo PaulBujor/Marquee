@@ -4,11 +4,13 @@ import {
 	CATALOGUE_LOOKUPS_MAX,
 	CONFLICT_SAMPLE_MAX,
 	type OrderingStore,
+	type StremioIndexStore,
 	orderingsToFetch,
 	reconcilePass,
 	seriesIds
 } from './pass';
 import type { Snapshot } from './reconcile';
+import { CHANGED_IDS_MAX, type StremioIndex, stremioSide } from './stremio-index';
 import { cinemetaApi } from './testing/cinemeta';
 import {
 	type LibraryItem,
@@ -67,6 +69,19 @@ function written(account: { requests: { url: string; body: Record<string, unknow
 	return puts.flatMap(({ body }) => (body.changes ?? []) as LibraryItem[]);
 }
 
+/** What each `datastoreGet` asked for: `{ all: true }`, or the ids — never both. */
+function reads(account: { requests: { url: string; body: Record<string, unknown> }[] }) {
+	return account.requests
+		.filter(({ url }) => url.endsWith('/datastoreGet'))
+		.map(({ body }) => (body.all === true ? { all: true } : { ids: body.ids }));
+}
+
+/** The map a full pull would have recorded for these items: the marker Stremio answers. */
+function indexOf(items: LibraryItem[]): StremioIndex {
+	const meta = items.map((item): [string, number] => [item._id, Date.parse(item._mtime ?? '')]);
+	return stremioSide(null, meta, items).index;
+}
+
 /** Marquee's two calls, routed by method: the paged read, then the batch of commands. */
 function marqueeApi(options: { entries?: LibraryEntry[]; status?: number } = {}) {
 	const requests: { method: string; body: unknown }[] = [];
@@ -86,6 +101,20 @@ function marqueeApi(options: { entries?: LibraryEntry[]; status?: number } = {})
 	} as unknown as Fetcher;
 
 	return { fetcher, requests };
+}
+
+/** The map the last pass recorded, so `index()` after a pass is what it chose to record. */
+function memoryIndex(initial: StremioIndex | null = null) {
+	let items = initial;
+
+	const store: StremioIndexStore = {
+		read: async () => items,
+		write: async (index) => {
+			items = index;
+		}
+	};
+
+	return { store, index: () => items };
 }
 
 function memoryOrderings(initial: Record<string, string[]> = {}) {
@@ -115,6 +144,8 @@ interface PassOptions {
 	known?: Record<string, string[]>;
 	marqueeStatus?: number;
 	dryRun?: boolean;
+	/** The map the last pass recorded; absent is a handle that has never recorded one. */
+	index?: StremioIndex;
 }
 
 /** One pass over in-memory Stremio, Cinemeta and Marquee. */
@@ -127,17 +158,19 @@ function run(options: PassOptions = {}) {
 	});
 	const marquee = marqueeApi({ entries: options.entries ?? [], status: options.marqueeStatus });
 	const { store, orderings } = memoryOrderings(options.known);
+	const index = memoryIndex(options.index ?? null);
 
 	const pass = reconcilePass({
 		snapshot: options.snapshot ?? {},
 		orderings: store,
+		stremioIndex: index.store,
 		stremio: { stremioApi: API, authKey: AUTH_KEY, fetchImpl: account.fetch },
 		cinemeta: { cinemetaApi: CATALOGUE, fetchImpl: catalogue.fetch },
 		marquee: { fetcher: marquee.fetcher, token: 'mqr_test' },
 		dryRun: options.dryRun
 	});
 
-	return { pass, account, catalogue, marquee, orderings };
+	return { pass, account, catalogue, marquee, orderings, index: index.index };
 }
 
 describe('what a pass writes', () => {
@@ -192,6 +225,134 @@ describe('what a pass writes', () => {
 		const { pass } = run({ entries: [entry({ imdbId: null }), entry({ episodes: null })] });
 
 		expect((await pass).counts).toEqual({ applied: 0, created: 0, conflicted: 0, skipped: 2 });
+	});
+});
+
+describe('reading Stremio by id', () => {
+	const agreed: Snapshot = {
+		[SERIES]: { removed: false, watched: [KEYS[0]] },
+		[OTHER_SERIES]: { removed: false, watched: [OTHER_KEYS[0]] }
+	};
+
+	/** Marquee's row for the second series, which the first test's `entry()` does not cover. */
+	const other = entry({
+		imdbId: OTHER_SERIES,
+		tracking: { mediaId: 'media-3', status: 'watching', removed: false },
+		media: { id: 'media-3', type: 'show' },
+		episodes: [{ season: 1, episode: 1, watched: true }]
+	});
+
+	/** Both sides in agreement, so any write a test sees is the one it asked for. */
+	const library = () => [seriesItem(SERIES, [KEYS[0]]), seriesItem(OTHER_SERIES, [OTHER_KEYS[0]])];
+
+	// A handle that has never recorded a map has nothing to trust, so its first pass is the full read
+	// — and the map it records is what makes every pass after it a delta.
+	it('reads the whole library when there is no map yet', async () => {
+		const items = library();
+		const { pass, account, index } = run({
+			items,
+			entries: [entry(), other],
+			snapshot: agreed
+		});
+
+		await pass;
+
+		expect(reads(account)).toEqual([{ all: true }]);
+		expect(index()).toEqual(indexOf(items));
+	});
+
+	// The point of the change index: a settled library costs one metadata call and no library read.
+	it('asks for no items at all when nothing in Stremio moved', async () => {
+		const items = library();
+		const { pass, account, index } = run({
+			items,
+			entries: [entry(), other],
+			snapshot: agreed,
+			index: indexOf(items)
+		});
+
+		expect((await pass).counts.applied).toBe(0);
+		expect(reads(account)).toEqual([]);
+		// Recorded as read, so the next pass is a delta against exactly this.
+		expect(index()).toEqual(indexOf(items));
+	});
+
+	it('asks for exactly the ids whose marker moved', async () => {
+		const items = library();
+		const moved = [{ ...items[0]!, _mtime: '2024-02-01T00:00:00.000Z' }, items[1]!];
+		const { pass, account } = run({
+			items: moved,
+			entries: [entry(), other],
+			snapshot: agreed,
+			index: indexOf(items)
+		});
+
+		await pass;
+
+		expect(reads(account)).toEqual([{ ids: [SERIES] }]);
+	});
+
+	// A `datastorePut` replaces the record, so a title the merge may write has to be one the pass read:
+	// Stremio not having moved says nothing about what Marquee has to push.
+	it('asks for a title Marquee moved, and puts the whole item it read', async () => {
+		const items = library();
+		const { pass, account } = run({
+			items,
+			entries: [
+				entry(),
+				entry({
+					imdbId: OTHER_SERIES,
+					tracking: { mediaId: 'media-3', status: 'watching', removed: true },
+					media: { id: 'media-3', type: 'show' },
+					episodes: [{ season: 1, episode: 1, watched: true }]
+				})
+			],
+			snapshot: agreed,
+			index: indexOf(items)
+		});
+
+		await pass;
+
+		expect(reads(account)).toEqual([{ ids: [OTHER_SERIES] }]);
+		expect(written(account)[0]).toMatchObject({
+			_id: OTHER_SERIES,
+			name: 'Breaking Bad',
+			removed: true,
+			_mtime: '2024-01-01T00:00:00.000Z'
+		});
+	});
+
+	it('drops an id the change index no longer lists, so the merge sees it gone', async () => {
+		const items = library();
+		const { pass, index } = run({
+			items: items.filter((item) => item._id !== OTHER_SERIES),
+			entries: [entry()],
+			snapshot: agreed,
+			index: indexOf(items)
+		});
+
+		const result = await pass;
+
+		expect(Object.keys(index() ?? {})).toEqual([SERIES]);
+		// Gone from both sides, so the agreement for it is history nobody can act on.
+		expect(result.snapshot?.[OTHER_SERIES]).toBeUndefined();
+	});
+
+	// Past the cap a targeted read would be a partial one, and recording it would leave every id it
+	// never fetched out of the map for ever — so the whole library is read instead.
+	it('reads the whole library when the change set is over the cap', async () => {
+		const many = Array.from({ length: CHANGED_IDS_MAX + 1 }, (_, index) =>
+			libraryItem({ _id: `tt${10_000_000 + index}` })
+		);
+		const stale = Object.fromEntries(
+			Object.entries(indexOf(many)).map(([id, entry]) => [id, { ...entry, mtime: entry.mtime - 1 }])
+		);
+		const { pass, account, index } = run({ items: many, index: stale });
+
+		await pass;
+
+		expect(reads(account)).toEqual([{ all: true }]);
+		expect(Object.keys(index() ?? {})).toHaveLength(many.length);
 	});
 });
 
@@ -561,6 +722,7 @@ describe('failures', () => {
 		const pass = reconcilePass({
 			snapshot: {},
 			orderings: memoryOrderings().store,
+			stremioIndex: memoryIndex().store,
 			stremio: {
 				stremioApi: API,
 				authKey: 'somebody-elses-key',
