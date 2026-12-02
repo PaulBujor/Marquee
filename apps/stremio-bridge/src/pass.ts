@@ -114,7 +114,7 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 	// The change index, `[[id, mtime], …]`: one entry per stored item. Compared with the map the last
 	// pass recorded, it names the items that moved; the map itself supplies the rest of Stremio's side,
 	// so a settled library costs one call where a pass used to read every title.
-	const meta = await datastoreMeta(input.stremio, { all: true });
+	const meta = await datastoreMeta(input.stremio);
 	const previous = await input.stremioIndex.read();
 	const ids = previous === null ? null : changedIds(previous, meta, adapted.titles, input.snapshot);
 

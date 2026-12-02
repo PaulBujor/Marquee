@@ -152,6 +152,7 @@ export function stremioAccountApi(options: StremioAccountOptions = {}): StremioA
 				if (typeof body.collection !== 'string') return fail(SYNC_DISABLED);
 				// Also observed: `[[id, mtime], …]`, a per-item change index rather than collection
 				// metadata. `changed`/`lastModified` — this double's earlier guess — do not exist.
+				if (body.all === true) return ok([...collection(body).values()]);
 				return ok(
 					[...collection(body)].map(([id, item]) => [id, Date.parse(item._mtime ?? '') || 0])
 				);

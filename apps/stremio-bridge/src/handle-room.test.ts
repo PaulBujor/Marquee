@@ -628,7 +628,7 @@ describe('the change index', () => {
 		expect(upstream.account.requests).toEqual([
 			{
 				url: `${API}/datastoreMeta`,
-				body: { authKey: record.stremioAuthKey, collection: 'libraryItem', all: true }
+				body: { authKey: record.stremioAuthKey, collection: 'libraryItem' }
 			},
 			{
 				url: `${API}/datastoreGet`,
