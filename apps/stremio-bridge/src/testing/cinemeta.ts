@@ -20,6 +20,13 @@ export interface CinemetaOptions {
 	movies?: string[];
 	/** Per id, the name the catalogue renders. An id with no entry is named by its id. */
 	names?: Record<string, string>;
+	/**
+	 * Ids it answers 200 for with no name — the measured wrong-type answer, which is a miss and not an
+	 * entry (`tt0133093` as *series* is a 200 with no name).
+	 */
+	unnamed?: string[];
+	/** Ids it answers 500 for: an outage, which asks nothing about the title. */
+	errors?: string[];
 }
 
 /** `/meta/series/tt0944947.json` — path segments, as Cinemeta serves them. */
@@ -33,6 +40,8 @@ export function cinemetaApi(options: CinemetaOptions = {}): CinemetaApi {
 	const series = options.series ?? {};
 	const movies = new Set(options.movies ?? []);
 	const names = options.names ?? {};
+	const unnamed = new Set(options.unnamed ?? []);
+	const errors = new Set(options.errors ?? []);
 
 	return {
 		requests,
@@ -41,16 +50,18 @@ export function cinemetaApi(options: CinemetaOptions = {}): CinemetaApi {
 			requests.push(request.url);
 
 			const [, type = '', id = ''] = META_PATH.exec(new URL(request.url).pathname) ?? [];
+			if (errors.has(id)) return new Response('Server error', { status: 500 });
+
 			const keys = series[id];
+			const carried = type === 'series' ? keys !== undefined : movies.has(id);
 			// A movie the catalogue does not carry and a series it does not carry both answer 404.
-			if (type === 'series' ? !keys : !movies.has(id))
-				return new Response('Not found', { status: 404 });
+			if (!carried && !unnamed.has(id)) return new Response('Not found', { status: 404 });
 
 			return Response.json({
 				meta: {
 					id,
 					type,
-					name: names[id] ?? id,
+					...(unnamed.has(id) ? {} : { name: names[id] ?? id }),
 					poster: posterFor(id),
 					videos: (keys ?? []).map((key) => ({
 						id: key,

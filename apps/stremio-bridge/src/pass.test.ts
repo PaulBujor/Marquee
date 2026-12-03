@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { type CatalogueMisses, MISS_TTL_MS } from './cinemeta';
 import type { LibraryEntry } from './marquee';
 import {
 	CATALOGUE_LOOKUPS_MAX,
 	CONFLICT_SAMPLE_MAX,
+	type MissStore,
 	type OrderingStore,
 	type StremioIndexStore,
 	orderingsToFetch,
@@ -134,6 +136,20 @@ function memoryOrderings(initial: Record<string, string[]> = {}) {
 	return { store, orderings };
 }
 
+/** The miss store a pass writes to, and what it holds, so a test reads what the next pass would. */
+function memoryMisses(initial: CatalogueMisses = {}) {
+	let items = initial;
+
+	const store: MissStore = {
+		read: async () => items,
+		write: async (next) => {
+			items = next;
+		}
+	};
+
+	return { store, misses: () => items };
+}
+
 interface PassOptions {
 	items?: LibraryItem[];
 	entries?: LibraryEntry[];
@@ -141,7 +157,11 @@ interface PassOptions {
 	series?: Record<string, string[]>;
 	movies?: string[];
 	names?: Record<string, string>;
+	/** Ids the catalogue answers 500 for: an outage, not an answer. */
+	errors?: string[];
 	known?: Record<string, string[]>;
+	/** The misses the last pass recorded; absent is a handle that has never recorded one. */
+	misses?: CatalogueMisses;
 	marqueeStatus?: number;
 	dryRun?: boolean;
 	/** The map the last pass recorded; absent is a handle that has never recorded one. */
@@ -154,15 +174,18 @@ function run(options: PassOptions = {}) {
 	const catalogue = cinemetaApi({
 		series: options.series ?? { [SERIES]: KEYS, [OTHER_SERIES]: OTHER_KEYS },
 		movies: options.movies,
-		names: options.names
+		names: options.names,
+		errors: options.errors
 	});
 	const marquee = marqueeApi({ entries: options.entries ?? [], status: options.marqueeStatus });
 	const { store, orderings } = memoryOrderings(options.known);
+	const { store: missStore, misses } = memoryMisses(options.misses);
 	const index = memoryIndex(options.index ?? null);
 
 	const pass = reconcilePass({
 		snapshot: options.snapshot ?? {},
 		orderings: store,
+		misses: missStore,
 		stremioIndex: index.store,
 		stremio: { stremioApi: API, authKey: AUTH_KEY, fetchImpl: account.fetch },
 		cinemeta: { cinemetaApi: CATALOGUE, fetchImpl: catalogue.fetch },
@@ -170,7 +193,7 @@ function run(options: PassOptions = {}) {
 		dryRun: options.dryRun
 	});
 
-	return { pass, account, catalogue, marquee, orderings, index: index.index };
+	return { pass, account, catalogue, marquee, orderings, misses, index: index.index };
 }
 
 describe('what a pass writes', () => {
@@ -457,6 +480,74 @@ describe('adding a title only Marquee has', () => {
 	});
 });
 
+// The #366 starvation: a title the catalogue will never carry was looked up on every pass, so ten of
+// them spent the whole look-up ceiling and every create behind them waited for ever. A 404 is an
+// answered question, so it is remembered — and an outage, which answered nothing, is not.
+describe('a title the catalogue does not carry', () => {
+	it('remembers the answer instead of asking again on the next pass', async () => {
+		const first = run({ entries: [movieEntry()] });
+		const firstResult = await first.pass;
+
+		expect(first.catalogue.requests).toEqual([`${CATALOGUE}/meta/movie/${MOVIE}.json`]);
+		expect(firstResult.counts).toEqual({ applied: 0, created: 0, conflicted: 0, skipped: 1 });
+		const recorded = first.misses();
+		expect(Object.keys(recorded)).toEqual([MOVIE]);
+		expect(Number.isFinite(Date.parse(recorded[MOVIE]!.at))).toBe(true);
+
+		const second = run({ entries: [movieEntry()], misses: recorded });
+		const secondResult = await second.pass;
+
+		// No request at all: the answer stands until the TTL runs out.
+		expect(second.catalogue.requests).toEqual([]);
+		expect(secondResult.counts).toEqual({ applied: 0, created: 0, conflicted: 0, skipped: 1 });
+		// Nothing is owed by a title that costs nothing, so the room is not asked to follow on.
+		expect(secondResult.truncated).toBe(false);
+	});
+
+	// A memory with an expiry, not a tombstone: Cinemeta does add titles, so a stale miss is retried
+	// and a title it now carries heals.
+	it('retries a miss older than the TTL, and clears it when the catalogue has the title', async () => {
+		const stale = new Date(Date.now() - MISS_TTL_MS - 1).toISOString();
+		const { pass, catalogue, misses } = run({
+			entries: [movieEntry()],
+			movies: [MOVIE],
+			misses: { [MOVIE]: { at: stale } }
+		});
+
+		const result = await pass;
+
+		expect(catalogue.requests).toHaveLength(1);
+		expect(result.counts.created).toBe(1);
+		expect(misses()).toEqual({});
+	});
+
+	it('re-stamps a stale miss the catalogue still does not carry', async () => {
+		const stale = new Date(Date.now() - MISS_TTL_MS - 1).toISOString();
+		const { pass, catalogue, misses } = run({
+			entries: [movieEntry()],
+			misses: { [MOVIE]: { at: stale } }
+		});
+
+		await pass;
+
+		expect(catalogue.requests).toHaveLength(1);
+		expect(Date.parse(misses()[MOVIE]!.at)).toBeGreaterThan(Date.parse(stale));
+	});
+
+	// An outage belongs to the catalogue, not to the title: recording it would leave a title it does
+	// carry unaskable for a week.
+	it('never records an error as a miss, and asks again on the next pass', async () => {
+		const first = run({ entries: [movieEntry()], errors: [MOVIE] });
+
+		await expect(first.pass).rejects.toThrow('Cinemeta answered 500');
+		expect(first.misses()).toEqual({});
+
+		const second = run({ entries: [movieEntry()], movies: [MOVIE], misses: first.misses() });
+
+		expect((await second.pass).counts.created).toBe(1);
+	});
+});
+
 describe('the catalogue ordering', () => {
 	it('reads a series ordering once, then from its own storage', async () => {
 		const first = run({
@@ -722,6 +813,7 @@ describe('failures', () => {
 		const pass = reconcilePass({
 			snapshot: {},
 			orderings: memoryOrderings().store,
+			misses: memoryMisses().store,
 			stremioIndex: memoryIndex().store,
 			stremio: {
 				stremioApi: API,

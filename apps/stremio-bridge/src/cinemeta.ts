@@ -28,33 +28,58 @@ export interface CinemetaMeta {
 }
 
 /**
- * A title's catalogue entry, or null when the catalogue has no usable one — an unknown id, or a body
- * that is not the shape below. Null is not an empty entry: a create is skipped rather than built
- * without the metadata Stremio would render.
+ * What one look-up answered. Three outcomes, because two of them are not the same thing:
  *
- * A request that cannot be made at all throws, because that is an outage: the room's alarm backs
- * off and the pass runs again, rather than merging against the series it happened to read.
+ * - `found` — a usable entry.
+ * - `missing` — an *answered* question: a 404, or a 200 whose body carries no name (the measured
+ *   wrong-type answer — `tt0133093` as *series* is a 200 with no name). Remembered, because asking
+ *   again gets the same answer for the price of a subrequest.
+ * - `error` — no answer at all: a network failure or a 5xx. Never remembered, only retried.
+ *
+ * Collapsing them into one `null` is what let a title the catalogue will never carry look like a bad
+ * minute, and made the create queue re-ask it on every pass.
+ */
+export type CatalogueLookup =
+	| { outcome: 'found'; meta: CinemetaMeta }
+	| { outcome: 'missing' }
+	| { outcome: 'error'; error: unknown };
+
+/**
+ * A title's catalogue entry, or the reason there is none. `missing` is a create skipped rather than
+ * built without the metadata Stremio would render, and `error` is a look-up the caller must not
+ * record: an outage asked nothing, so the title is planned again next pass.
  */
 export async function metaOf(
 	client: CinemetaClient,
 	type: 'movie' | 'series',
 	id: string
-): Promise<CinemetaMeta | null> {
+): Promise<CatalogueLookup> {
 	// The id comes from a library item or a Marquee entry, so it is checked before it becomes a URL path.
-	if (!isImdbId(id)) return null;
+	if (!isImdbId(id)) return { outcome: 'missing' };
 
 	const fetchImpl = client.fetchImpl ?? fetch;
-	const response = await fetchImpl(`${client.cinemetaApi}/meta/${type}/${id}.json`, {
-		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
-	});
-	// Cinemeta answers 404 for a title it does not carry, with no body worth reading.
-	if (!response.ok) return null;
+	let response: Response;
+	try {
+		response = await fetchImpl(`${client.cinemetaApi}/meta/${type}/${id}.json`, {
+			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+		});
+	} catch (error) {
+		return { outcome: 'error', error };
+	}
+
+	// Cinemeta answers 404 for a title it does not carry: that is its answer, with no body worth reading.
+	if (response.status === 404) return { outcome: 'missing' };
+	// Anything else that is not ok is the catalogue failing to answer, which says nothing about the
+	// title — the one case that must never be remembered as a miss.
+	if (!response.ok)
+		return { outcome: 'error', error: new Error(`Cinemeta answered ${response.status}`) };
 
 	const body = (await response.json().catch(() => null)) as {
 		meta?: { name?: unknown; poster?: unknown; videos?: unknown };
 	} | null;
+	// A body with no name is the wrong-type answer, not an entry: it renders nothing.
 	const meta = body?.meta;
-	if (typeof meta?.name !== 'string' || meta.name === '') return null;
+	if (typeof meta?.name !== 'string' || meta.name === '') return { outcome: 'missing' };
 
 	const videos = Array.isArray(meta.videos)
 		? meta.videos
@@ -63,21 +88,65 @@ export async function metaOf(
 		: [];
 
 	return {
-		name: meta.name,
-		poster: typeof meta.poster === 'string' && meta.poster !== '' ? meta.poster : null,
-		// A bitfield gives each position meaning, so a repeated video would put two bits on one key.
-		// Every other field of a video (`season`, `episode`, …) is irrelevant: the id is the position.
-		videos: [...new Set(videos)]
+		outcome: 'found',
+		meta: {
+			name: meta.name,
+			poster: typeof meta.poster === 'string' && meta.poster !== '' ? meta.poster : null,
+			// A bitfield gives each position meaning, so a repeated video would put two bits on one key.
+			// Every other field of a video (`season`, `episode`, …) is irrelevant: the id is the position.
+			videos: [...new Set(videos)]
+		}
 	};
 }
 
 /**
- * A series' video ids in catalogue order (`tt…:1:1`, …), or null when the catalogue has no ordering
- * for it — an unknown id, or one it lists no episodes for. Null is not an empty catalogue: the merge
- * reports it as a conflict rather than reading "nothing watched".
+ * How long a miss stands before the title is asked about again. Deliberately a memory rather than a
+ * tombstone: Cinemeta does add titles, so a title it now carries has to be able to heal.
  */
-export async function videoKeys(client: CinemetaClient, id: string): Promise<string[] | null> {
-	const meta = await metaOf(client, 'series', id);
+export const MISS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-	return meta && meta.videos.length > 0 ? meta.videos : null;
+/** Bumped when a stored miss stops meaning what it says, so a record written before it is discarded. */
+export const MISSES_VERSION = 1;
+
+/** Per id, when the catalogue answered that it does not carry the title. */
+export type CatalogueMisses = Record<string, { at: string }>;
+
+export interface MissesRecord {
+	version: number;
+	items: CatalogueMisses;
+}
+
+/**
+ * The stored misses, or `null` when the value is not one this version can read. One unreadable entry
+ * discards the whole record, the same discipline as `stremio-index`: a map half-believed is a map
+ * that skips look-ups nobody can account for. What a caller does with the `null` is the difference —
+ * see `MissStore` in `pass.ts`, which asks again rather than refusing the pass.
+ */
+export function readMissesRecord(stored: unknown): CatalogueMisses | null {
+	const record = stored as Partial<MissesRecord> | null;
+	if (typeof record !== 'object' || record === null) return null;
+	if (record.version !== MISSES_VERSION) return null;
+
+	const items = record.items;
+	if (typeof items !== 'object' || items === null) return null;
+
+	return Object.values(items).every(isMissed) ? (items as CatalogueMisses) : null;
+}
+
+function isMissed(value: unknown): boolean {
+	const at = (value as { at?: unknown } | null)?.at;
+
+	return typeof at === 'string' && Number.isFinite(Date.parse(at));
+}
+
+/**
+ * The ids whose miss still stands at `now`: answered inside `MISS_TTL_MS`. Anything older is asked
+ * again, which is the whole difference between this and a tombstone.
+ */
+export function freshMisses(misses: CatalogueMisses, now: number): Set<string> {
+	return new Set(
+		Object.entries(misses)
+			.filter(([, { at }]) => now - Date.parse(at) < MISS_TTL_MS)
+			.map(([id]) => id)
+	);
 }

@@ -6,7 +6,13 @@
  * `handle-room.ts` owns only the storage, the alarm and the KV record.
  */
 import { adaptEntries } from './adapt';
-import { type CinemetaClient, type CinemetaMeta, metaOf, videoKeys } from './cinemeta';
+import {
+	type CatalogueMisses,
+	type CinemetaClient,
+	type CinemetaMeta,
+	freshMisses,
+	metaOf
+} from './cinemeta';
 import { type MarqueeClient, applyCommands, listLibrary } from './marquee';
 import type { PassCounts, PlanSample } from './pass-schedule';
 import {
@@ -71,6 +77,24 @@ export interface StremioIndexStore {
 	write(index: StremioIndex): Promise<void>;
 }
 
+/**
+ * Where a pass keeps the titles the catalogue has answered that it does not carry, so a create is
+ * not re-asked on every pass — a 404 is an answered question, the same lesson as the alias table,
+ * and ten unaskable titles ahead of a real create used to spend the whole look-up ceiling for ever.
+ *
+ * Fails **open**, unlike `stremio-index`: a value it cannot read is "I don't know what I asked", so
+ * it answers empty and the pass asks again. The two rules differ because of what the map feeds. A
+ * miss is only ever an optimisation over asking — believing an id was asked costs one look-up. The
+ * index is an input to a *decision*: a delta computed against a map with a missing entry records
+ * agreement for an item nobody read, and that costs a user their watched bits. So that one fails
+ * closed to a full pull, and this one fails open to asking.
+ */
+export interface MissStore {
+	read(): Promise<CatalogueMisses>;
+	/** The misses that still stand after this pass: new ones recorded, resolved or expired ones gone. */
+	write(misses: CatalogueMisses): Promise<void>;
+}
+
 /** Where a pass keeps the series orderings it has already looked up. */
 export interface OrderingStore {
 	/** The orderings already known for these series ids. An id with no entry is looked up. */
@@ -84,6 +108,7 @@ export interface OrderingStore {
 export interface PassInput {
 	snapshot: Snapshot;
 	orderings: OrderingStore;
+	misses: MissStore;
 	stremioIndex: StremioIndexStore;
 	stremio: StremioClient;
 	cinemeta: CinemetaClient;
@@ -136,12 +161,14 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 	const known = await input.orderings.read(seriesIds(side.items));
 	const fetched = new Map<string, string[]>();
 	for (const id of orderingsToFetch(side.items, known)) {
-		const keys = await videoKeys(input.cinemeta, id);
-		// A lookup that found nothing is remembered as an empty ordering rather than retried every
+		const lookup = await metaOf(input.cinemeta, 'series', id);
+		if (lookup.outcome === 'error') throw lookup.error;
+
+		// A lookup that found no ordering is remembered as an empty one rather than retried every
 		// pass: Cinemeta does not carry every show, and a library with enough of them would spend the
 		// whole per-pass ceiling on the same ids and never look up a new one. The merge reports those
 		// as conflicts, so nothing is decided from the gap.
-		fetched.set(id, keys ?? []);
+		fetched.set(id, lookup.outcome === 'found' ? lookup.meta.videos : []);
 	}
 
 	const plan = planReconcile({
@@ -157,6 +184,7 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 		plan.creates,
 		plan.conflicts,
 		fetched,
+		await input.misses.read(),
 		CATALOGUE_LOOKUPS_MAX - fetched.size
 	);
 
@@ -185,6 +213,7 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 	// second storage key per series, and a stale one to know when to retry anyway.
 	await input.orderings.write(fetched);
 	await input.orderings.drop(plan.staleOrderings.filter((id) => known.has(id)));
+	await input.misses.write(creates.misses);
 
 	// A refusal is per title, so the rest of the batch still applied; the ids are what makes a
 	// partial application visible instead of looking like a clean pass.
@@ -224,41 +253,62 @@ interface CreateOutcome {
 	notOnPlatform: number;
 	/** Creates the look-up ceiling left for a later pass. */
 	deferred: number;
+	/** The misses to record: the answers this pass got, plus the ones that still stand from before. */
+	misses: CatalogueMisses;
 }
 
 /**
  * Builds the item for each create intent. The merge names the title and the watched set; everything a
  * library view renders comes from the catalogue, and one look-up per title spends the same per-pass
- * ceiling the orderings do — so what does not fit is left for the next pass rather than guessed at.
+ * ceiling the orderings do — so a miss is remembered rather than re-asked, and what does not fit is
+ * left for the next pass rather than guessed at.
  */
 async function createItems(
 	cinemeta: CinemetaClient,
 	titles: MarqueeTitle[],
 	conflicts: Conflict[],
 	orderings: Map<string, string[]>,
+	misses: CatalogueMisses,
 	maxLookups: number
 ): Promise<CreateOutcome> {
-	const outcome: CreateOutcome = { created: [], notOnPlatform: 0, deferred: 0 };
+	// Rebuilt from what this pass saw, so a title that is now found clears its miss and one no longer
+	// in the create set stops being remembered at all.
+	const outcome: CreateOutcome = { created: [], notOnPlatform: 0, deferred: 0, misses: {} };
+	const fresh = freshMisses(misses, Date.now());
 	let lookups = 0;
 
 	for (const title of titles) {
+		// Asked and answered recently, so the answer stands and this costs no subrequest — and because
+		// it costs none it is not deferred either, which is what stops a title Cinemeta will never carry
+		// from reporting the pass as truncated and following itself on every nudge window.
+		const missed = misses[title.id];
+		if (missed && fresh.has(title.id)) {
+			outcome.notOnPlatform += 1;
+			outcome.misses[title.id] = missed;
+			continue;
+		}
+
 		if (lookups >= maxLookups) {
 			outcome.deferred += 1;
 			continue;
 		}
 
 		const type = title.type === 'movie' ? 'movie' : 'series';
-		const meta = await metaOf(cinemeta, type, title.id);
+		const lookup = await metaOf(cinemeta, type, title.id);
 		lookups += 1;
 
-		if (!meta) {
-			// shortcut: the 404 is not remembered, so these titles spend the whole ceiling again every pass
-			// and starve every create behind them. Revisit when a create backlog stalls — the orderings
-			// store already keeps an empty ordering as "asked and answered", which is the memory this has
-			// none of. Until then `CATALOGUE_LOOKUPS_MAX` such titles are a permanent ceiling on creates.
+		// An outage asked nothing, so nothing is recorded for it and the title is planned again next
+		// pass. Thrown rather than merged around, so the room's alarm backs off a catalogue that is
+		// failing instead of a pass that looks complete reporting work it never did.
+		if (lookup.outcome === 'error') throw lookup.error;
+
+		if (lookup.outcome === 'missing') {
 			outcome.notOnPlatform += 1;
+			outcome.misses[title.id] = { at: new Date().toISOString() };
 			continue;
 		}
+
+		const meta = lookup.meta;
 
 		// A movie's bitfield is indexed by its own id, so one bit needs no catalogue ordering.
 		if (type === 'movie') {
@@ -312,7 +362,8 @@ function createItem(title: MarqueeTitle, meta: CinemetaMeta, keys: string[]): Cr
 
 /**
  * A plan nobody applied: the counts it planned, the sample of it, and no agreement to record. It
- * returns before the orderings are written too — a dry run writes nothing it decided from.
+ * returns before the orderings and the misses are written too — a dry run writes nothing it decided
+ * from, so it asks Cinemeta again on the next one, exactly as it does for an ordering.
  */
 function dryRun(
 	plan: ReconcilePlan,
