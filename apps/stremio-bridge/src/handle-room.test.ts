@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BridgeRecord } from './bridges';
 import { readBridge } from './bridges';
 import { HandleRoom, readSnapshot, writeSnapshot } from './handle-room';
+import type { LibraryEntry } from './marquee';
+import { CATALOGUE_LOOKUPS_MAX } from './pass';
 import {
 	BACKOFF_BASE_MS,
 	NUDGE_MS,
@@ -71,6 +73,10 @@ const record: BridgeRecord = {
 function upstreams(
 	options: {
 		items?: LibraryItem[];
+		/** What Marquee tracks: a title Stremio does not hold is what a pass creates. */
+		entries?: LibraryEntry[];
+		/** Movie ids the catalogue carries. Every other id it answers 404 for. */
+		movies?: string[];
 		onCall?: (call: number) => Promise<void> | void;
 		/** Marquee's watermark. A test moves `value` to prove a probe turns into a pass. */
 		sequence?: { value: number };
@@ -89,7 +95,7 @@ function upstreams(
 			}
 		]
 	});
-	const catalogue = cinemetaApi({ series: { [SERIES]: KEYS } });
+	const catalogue = cinemetaApi({ series: { [SERIES]: KEYS }, movies: options.movies });
 	const sequence = options.sequence ?? { value: 0 };
 	/** What was asked of Marquee, so "the probe happened but no pass did" is asserted, not assumed. */
 	const asked: { path: string; method: string }[] = [];
@@ -114,7 +120,7 @@ function upstreams(
 
 		return method === 'POST'
 			? Response.json({ applied: 1, unchanged: 0, failed: [] })
-			: Response.json({ entries: [], nextCursor: null });
+			: Response.json({ entries: options.entries ?? [], nextCursor: null });
 	};
 
 	return {
@@ -635,6 +641,86 @@ describe('the change index', () => {
 				body: { authKey: record.stremioAuthKey, collection: 'libraryItem', all: true }
 			}
 		]);
+	});
+});
+
+/** Marquee tracking a movie, which is the one direction a pass can create from. */
+const tracked = (id: string): LibraryEntry => ({
+	imdbId: id,
+	tracking: { mediaId: `media-${id}`, status: 'want_to_watch', removed: false },
+	media: { id: `media-${id}`, type: 'movie' },
+	episodes: null
+});
+
+/** The misses a pass has recorded, as a handle that has run one would read them back. */
+const freshMisses = (ids: string[]) => ({
+	version: 1,
+	items: Object.fromEntries(ids.map((id) => [id, { at: new Date().toISOString() }]))
+});
+
+describe('a title the catalogue does not carry', () => {
+	const MISSING = 'tt10466872';
+	const CARRIED = 'tt0133093';
+
+	// The memory itself: a title Cinemeta answered 404 for costs one look-up ever, because the answer
+	// survives in the room's own storage and the next pass reads it back instead of asking.
+	it('records the miss, and asks the catalogue nothing on the next pass', async () => {
+		const upstream = upstreams({ items: [], entries: [tracked(MISSING)] });
+		const { room: handle, values } = room({ marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await handle.alarm();
+
+		expect(upstream.catalogue.requests).toEqual([`${CATALOGUE}/meta/movie/${MISSING}.json`]);
+		expect(values.get('catalogue-misses')).toMatchObject({ version: 1 });
+		expect(await statusOf(handle)).toMatchObject({ lastCounts: { created: 0, skipped: 1 } });
+
+		upstream.catalogue.requests.length = 0;
+		await handle.nudge();
+		await handle.alarm();
+
+		expect(upstream.catalogue.requests).toEqual([]);
+		expect(await statusOf(handle)).toMatchObject({ lastCounts: { created: 0, skipped: 1 } });
+	});
+
+	// An optimisation, so a value it cannot read means "ask again": the pass runs either way.
+	it('treats a miss store it cannot read as empty', async () => {
+		const upstream = upstreams({ items: [], entries: [tracked(CARRIED)], movies: [CARRIED] });
+		const { room: handle, values } = room({ marquee: upstream.marquee });
+		values.set('catalogue-misses', { version: 1, items: 'nope' });
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await handle.alarm();
+
+		expect(upstream.catalogue.requests).toEqual([`${CATALOGUE}/meta/movie/${CARRIED}.json`]);
+		expect(await statusOf(handle)).toMatchObject({ lastCounts: { created: 1 } });
+	});
+
+	// The user-visible half of #366: ten unaskable titles cost nothing, so the pass that only has a
+	// create left behind them is complete — and the room re-arms at the probe interval instead of
+	// following itself on every nudge window for a title Cinemeta will never answer for.
+	it('is complete once the misses cost no request, so the room re-arms on the probe interval', async () => {
+		const unaskable = Array.from(
+			{ length: CATALOGUE_LOOKUPS_MAX },
+			(_, index) => `tt${90_000_000 + index}`
+		);
+		const upstream = upstreams({
+			items: [],
+			entries: [...unaskable, CARRIED].map(tracked),
+			movies: [CARRIED]
+		});
+		const { room: handle, values, armed } = room({ marquee: upstream.marquee });
+		values.set('catalogue-misses', freshMisses(unaskable));
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await handle.alarm();
+
+		expect(upstream.catalogue.requests).toEqual([`${CATALOGUE}/meta/movie/${CARRIED}.json`]);
+		expect(await statusOf(handle)).toMatchObject({
+			lastCounts: { created: 1, skipped: unaskable.length },
+			consecutiveFailures: 0
+		});
+		expect(armed()).toBeGreaterThanOrEqual(Date.now() + PROBE_INTERVAL_MS - 1_000);
 	});
 });
 

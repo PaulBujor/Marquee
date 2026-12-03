@@ -7,9 +7,16 @@
  * the pass's own: each double records what it answered.
  */
 import { describe, expect, it } from 'vitest';
+import type { CatalogueMisses } from './cinemeta';
 import type { LibraryEntry } from './marquee';
 import { PAGES_MAX, readSyncState } from './marquee';
-import { CATALOGUE_LOOKUPS_MAX, type OrderingStore, WRITES_MAX, reconcilePass } from './pass';
+import {
+	CATALOGUE_LOOKUPS_MAX,
+	type MissStore,
+	type OrderingStore,
+	WRITES_MAX,
+	reconcilePass
+} from './pass';
 import { CREATES_MAX, type Snapshot, type SnapshotItem } from './reconcile';
 import { type StremioIndex, stremioSide } from './stremio-index';
 import { cinemetaApi } from './testing/cinemeta';
@@ -85,6 +92,8 @@ interface HandleOptions {
 	snapshot?: Snapshot;
 	/** The map the last pass recorded; absent is a handle that has never recorded one. */
 	index?: StremioIndex;
+	/** The misses the last pass recorded; absent is a handle that has never recorded one. */
+	misses?: CatalogueMisses;
 }
 
 /**
@@ -98,7 +107,15 @@ function handle(options: HandleOptions = {}) {
 
 	let snapshot: Snapshot = options.snapshot ?? {};
 	let index: StremioIndex | null = options.index ?? null;
+	let misses: CatalogueMisses = options.misses ?? {};
 	const orderings = new Map<string, string[]>();
+
+	const missStore: MissStore = {
+		read: async () => misses,
+		write: async (next) => {
+			misses = next;
+		}
+	};
 
 	const orderingStore: OrderingStore = {
 		read: async (ids) =>
@@ -146,6 +163,7 @@ function handle(options: HandleOptions = {}) {
 		const result = await reconcilePass({
 			snapshot,
 			orderings: orderingStore,
+			misses: missStore,
 			stremioIndex: {
 				read: async () => index,
 				write: async (next) => {
@@ -194,7 +212,7 @@ function handle(options: HandleOptions = {}) {
 		};
 	}
 
-	return { run, index: (): StremioIndex | null => index };
+	return { run, index: (): StremioIndex | null => index, misses: (): CatalogueMisses => misses };
 }
 
 describe('the subrequest budget', () => {
@@ -296,29 +314,48 @@ describe('a create backlog larger than one pass', () => {
 		expect(created).toEqual(ids);
 	});
 
-	// Recorded ceiling, not a passed test: a title Cinemeta does not carry is looked up again every
-	// pass, so a full ceiling of them ahead of a create that would succeed spends the whole budget
-	// and never reaches it. The ordering look-ups were given a memory for exactly this; creates have
-	// none (see the `shortcut:` in `pass.ts`).
-	it('cannot reach a create behind a ceiling of titles the catalogue does not carry', async () => {
+	// #366: ten titles Cinemeta does not carry ahead of a create backlog used to spend the whole
+	// look-up ceiling every pass, so nothing behind them was ever planned and `truncated` stayed true
+	// — which re-armed the room every 30 seconds instead of the probe interval. A remembered miss
+	// costs no request, so the second pass reaches the creates.
+	it('drains a create backlog behind a ceiling of titles the catalogue does not carry', async () => {
 		const missing = range(CATALOGUE_LOOKUPS_MAX).map((n) => imdbIdOf(n));
-		const carried = range(CATALOGUE_LOOKUPS_MAX).map((n) => imdbIdOf(CATALOGUE_LOOKUPS_MAX + n));
+		const carried = range(CATALOGUE_LOOKUPS_MAX + 5).map((n) =>
+			imdbIdOf(CATALOGUE_LOOKUPS_MAX + n)
+		);
 		const handle_ = handle({ movies: carried });
 		const entries = [...missing, ...carried].map((id) => movieEntry(id));
 
 		const first = await handle_.run(entries);
-		const second = await handle_.run(entries);
 
+		// The first pass can only answer for the unaskable titles: the ceiling is what they cost.
+		expect(first.calls.lookups).toBe(CATALOGUE_LOOKUPS_MAX);
 		expect(first.counts).toEqual({
 			applied: 0,
 			created: 0,
 			conflicted: 0,
 			skipped: CATALOGUE_LOOKUPS_MAX
 		});
-		expect(second.counts).toEqual(first.counts);
-		// Still owed, so the room follows the pass on — for as long as those titles stay in the library.
-		expect(second.result.truncated).toBe(true);
+		expect(first.result.truncated).toBe(true);
+		expect(Object.keys(handle_.misses())).toHaveLength(CATALOGUE_LOOKUPS_MAX);
+
+		// The second asks the catalogue nothing about them and spends every look-up on a create.
+		const second = await handle_.run(entries);
+
 		expect(second.calls.lookups).toBe(CATALOGUE_LOOKUPS_MAX);
+		expect(second.counts).toEqual({
+			applied: CATALOGUE_LOOKUPS_MAX,
+			created: CATALOGUE_LOOKUPS_MAX,
+			conflicted: 0,
+			skipped: CATALOGUE_LOOKUPS_MAX
+		});
+
+		// The rest is owed, and the pass after it is complete: nothing is left, so the room goes back
+		// to the probe interval rather than following itself on.
+		const third = await handle_.run(entries);
+
+		expect(third.counts).toEqual({ applied: 5, created: 5, conflicted: 0, skipped: 10 });
+		expect(third.result.truncated).toBe(false);
 	});
 });
 

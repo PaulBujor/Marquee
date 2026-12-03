@@ -20,9 +20,15 @@
  */
 import { DurableObject } from 'cloudflare:workers';
 import { markAuthFailed, readBridge, shortHandle, type BridgeRecord } from './bridges';
-import { CINEMETA_API_URL } from './cinemeta';
+import { CINEMETA_API_URL, MISSES_VERSION, type MissesRecord, readMissesRecord } from './cinemeta';
 import { type MarqueeClient, MarqueeError, isDeadToken, readSyncState } from './marquee';
-import { type OrderingStore, type PassResult, type StremioIndexStore, reconcilePass } from './pass';
+import {
+	type MissStore,
+	type OrderingStore,
+	type PassResult,
+	type StremioIndexStore,
+	reconcilePass
+} from './pass';
 import {
 	BACKOFF_BASE_MS,
 	NUDGE_MS,
@@ -48,6 +54,9 @@ const SNAPSHOT_KEY = 'snapshot';
 
 /** Stremio's side as the last pass read it: what a delta compares the meta index against. */
 const STREMIO_INDEX_KEY = 'stremio-index';
+
+/** The titles the catalogue has answered that it does not carry, so a create is not re-asked. */
+const MISSES_KEY = 'catalogue-misses';
 
 /** The watermark the last pass planned against, which is what makes a probe able to answer at all. */
 const SEQUENCE_KEY = 'sequence';
@@ -230,6 +239,7 @@ export class HandleRoom extends DurableObject<Env> {
 		const result = await reconcilePass({
 			snapshot: await readSnapshot(this.ctx.storage),
 			orderings: orderingStore(this.ctx.storage),
+			misses: missStore(this.ctx.storage),
 			stremioIndex: stremioIndexStore(this.ctx.storage),
 			stremio: { stremioApi: this.env.STREMIO_API_URL, authKey: bridge.stremioAuthKey },
 			cinemeta: { cinemetaApi: CINEMETA_API_URL },
@@ -284,6 +294,25 @@ function stremioIndexStore(storage: DurableObjectStorage): StremioIndexStore {
 				version: STREMIO_INDEX_VERSION,
 				items
 			} satisfies StremioIndexRecord);
+		}
+	};
+}
+
+/**
+ * The catalogue misses this handle has recorded: the memory that makes a 404 cost one look-up ever.
+ *
+ * A value it cannot read answers empty, so the next pass asks again — this map is an optimisation,
+ * and "I don't know what I asked" must never be why a pass refuses to run. `stremioIndexStore`
+ * above answers `null` for the same kinds of damage and means the opposite (a full pull), because a
+ * delta over a map with an entry nobody read records agreement for it, which is data loss.
+ */
+function missStore(storage: DurableObjectStorage): MissStore {
+	return {
+		async read() {
+			return readMissesRecord(await storage.get<unknown>(MISSES_KEY)) ?? {};
+		},
+		async write(items) {
+			await storage.put(MISSES_KEY, { version: MISSES_VERSION, items } satisfies MissesRecord);
 		}
 	};
 }
