@@ -7,7 +7,7 @@
  * is this map. It records what was *read*, never what was agreed, so a pass that fails after writing
  * it costs the next one a re-read rather than a decision made on a map nobody verified.
  */
-import { agrees, type MarqueeTitle, type Snapshot, type StremioItem } from './reconcile';
+import { type MarqueeTitle, type Snapshot, type StremioItem } from './reconcile';
 import type { LibraryItem, MetaEntry } from './stremio';
 
 /**
@@ -105,7 +105,11 @@ export function changedIds(
 		// No item, or nothing agreed yet: the merge tells Marquee, or plans a create. Neither is a put.
 		if (!entry || !agreed) continue;
 		// A `temp` item is written whenever it is agreed on, to promote it into the user's library.
-		if (!entry.temp && agrees(agreed, { removed: title.removed, watched: title.watched })) continue;
+		// Only a tombstone change or an episode/movie addition in Marquee requires a put — an un-watch
+		// in Marquee is retained by the union, so re-reading the item every pass would be a no-op.
+		const agreedSet = new Set(agreed.watched);
+		const marqueeAddedWatch = title.watched.some((key) => !agreedSet.has(key));
+		if (!entry.temp && title.removed === agreed.removed && !marqueeAddedWatch) continue;
 		ids.add(title.id);
 	}
 

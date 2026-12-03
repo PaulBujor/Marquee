@@ -13,7 +13,13 @@ import {
 	freshMisses,
 	metaOf
 } from './cinemeta';
-import { type MarqueeClient, applyCommands, listLibrary } from './marquee';
+import {
+	COMMAND_BATCH_MAX,
+	type MarqueeClient,
+	applyCommands,
+	listLibraryWithPages,
+	splitCommands
+} from './marquee';
 import type { PassCounts, PlanSample } from './pass-schedule';
 import {
 	planReconcile,
@@ -34,16 +40,16 @@ import { type StremioIndex, changedIds, stremioSide } from './stremio-index';
 import { encode } from './watched-field';
 
 /**
- * A pass shares one invocation's subrequest ceiling — 50 on the Free plan — between two account
- * calls, every Marquee page, the catalogue lookups and the write batches. It is one budget, so the
- * caps below are the terms of a single sum, not five independent limits: going over it does not fail
- * cleanly, it throws part-way through the writes with some of them already applied.
- *
- * `pass-scale.test.ts` measures one alarm's worst: a probe, then 2 account calls + 20 pages + 10
- * lookups + 15 put chunks — 48 of the 50. A command batch draws on the same `WRITES_MAX` a put does,
- * so the two can never both be at their own ceiling (750 puts is 15 chunks and no batch, 750 commands
- * is 2 batches and no chunk), which is what keeps the sum under the ceiling.
+ * A pass shares one invocation's subrequest ceiling — 50 on the Free plan — between KV credential
+ * reads/updates, the probe, every Marquee page, the catalogue lookups and the write batches. It is
+ * one budget, so the pass tracks what it spent on reads and lookups and caps write batches to the
+ * remaining subrequests instead of overflowing part-way through.
  */
+const SUBREQUESTS_MAX = 50;
+const KV_HEADROOM = 3;
+const PROBE_SUBREQUESTS = 1;
+const PUT_ITEMS_MAX = 50;
+const META_CONCURRENCY = 4;
 
 /**
  * Catalogue lookups per pass. Orderings are cached per handle, so this ceiling costs a large library
@@ -52,11 +58,10 @@ import { encode } from './watched-field';
 export const CATALOGUE_LOOKUPS_MAX = 10;
 
 /**
- * Writes per pass (`datastorePut` items plus Marquee commands). A 50-item put chunk and a 500-item
- * command batch cost one subrequest each, so this is the term that must not be unbounded: a large
- * library's first pass writes every title at once. What it leaves over is planned again next pass.
+ * Writes per pass (`datastorePut` items plus Marquee commands). Dynamically bounded further by
+ * remaining subrequests when combined with large reads or command batches.
  */
-export const WRITES_MAX = 750;
+export const WRITES_MAX = 700;
 
 /** How much of a dry run's plan the status carries: the first few of each, never the whole library. */
 const PLAN_SAMPLE_MAX = 5;
@@ -138,7 +143,8 @@ export interface PassResult {
 }
 
 export async function reconcilePass(input: PassInput): Promise<PassResult> {
-	const adapted = adaptEntries(await listLibrary(input.marquee));
+	const { entries, pages } = await listLibraryWithPages(input.marquee);
+	const adapted = adaptEntries(entries);
 
 	// The change index, `[[id, mtime], …]`: one entry per stored item. Compared with the map the last
 	// pass recorded, it names the items that moved; the map itself supplies the rest of Stremio's side,
@@ -153,67 +159,128 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 			: ids.length > 0
 				? await datastoreGet(input.stremio, { ids })
 				: [];
+	const readsCount = 1 + (ids === null || ids.length > 0 ? 1 : 0);
 	const side = stremioSide(ids === null ? null : previous, meta, items);
 	console.log(
 		ids === null ? '[pass] read the whole library' : `[pass] read ${ids.length} changed item(s)`
 	);
 
 	const known = await input.orderings.read(seriesIds(side.items));
-	const fetched = new Map<string, string[]>();
-	for (const id of orderingsToFetch(side.items, known)) {
-		const lookup = await metaOf(input.cinemeta, 'series', id);
-		if (lookup.outcome === 'error') throw lookup.error;
+	const missingOrderings = seriesIds(side.items).filter((id) => !known.has(id));
+	const toFetch = missingOrderings.slice(0, CATALOGUE_LOOKUPS_MAX);
+	const orderingsTruncated = missingOrderings.length > toFetch.length;
+	const fetched = await fetchOrderings(input.cinemeta, toFetch);
 
-		// A lookup that found no ordering is remembered as an empty one rather than retried every
-		// pass: Cinemeta does not carry every show, and a library with enough of them would spend the
-		// whole per-pass ceiling on the same ids and never look up a new one. The merge reports those
-		// as conflicts, so nothing is decided from the gap.
-		fetched.set(id, lookup.outcome === 'found' ? lookup.meta.videos : []);
-	}
+	const nowMs = Date.now();
+	const nowIso = new Date(nowMs).toISOString();
+	const previousMisses = await input.misses.read();
+	const freshMissIds = freshMisses(previousMisses, nowMs);
+	const activeTitleIds = new Set(
+		adapted.titles.filter((title) => !title.removed).map((title) => title.id)
+	);
 
 	const plan = planReconcile({
 		entries: adapted.titles,
 		items: side.items,
 		snapshot: input.snapshot,
 		videoKeys: Object.fromEntries([...known, ...fetched]),
+		freshMissIds,
+		nowIso,
 		maxWrites: WRITES_MAX
 	});
+
+	const spentOnReads = KV_HEADROOM + PROBE_SUBREQUESTS + pages + readsCount + fetched.size;
+	const remainingSubrequests = Math.max(0, SUBREQUESTS_MAX - spentOnReads);
+	const reservedPutChunks =
+		plan.creates.length === 0
+			? Math.ceil(plan.puts.length / PUT_ITEMS_MAX)
+			: Math.ceil(
+					(plan.puts.length + Math.min(plan.creates.length, CATALOGUE_LOOKUPS_MAX)) / PUT_ITEMS_MAX
+				);
+	const maxCreateLookups = input.dryRun
+		? Math.min(CATALOGUE_LOOKUPS_MAX - fetched.size, remainingSubrequests)
+		: Math.min(
+				CATALOGUE_LOOKUPS_MAX - fetched.size,
+				Math.max(0, remainingSubrequests - reservedPutChunks)
+			);
 
 	const creates = await createItems(
 		input.cinemeta,
 		plan.creates,
 		plan.conflicts,
 		fetched,
-		await input.misses.read(),
-		CATALOGUE_LOOKUPS_MAX - fetched.size
+		previousMisses,
+		activeTitleIds,
+		maxCreateLookups,
+		nowMs,
+		nowIso
 	);
 
 	// The map records what this pass *read*, not what it agreed, so it is recorded even by a dry run and
 	// before the writes this pass may not finish: a pass that fails after this leaves the next one
 	// re-reading only what moved since. It cannot make a later pass skip a write the way a recorded
 	// agreement would, because a title Marquee has moved is still read by id.
-	await input.stremioIndex.write(side.index);
+	const indexChangedBeforePut = !indexesEqual(previous, side.index);
+	if (
+		indexChangedBeforePut &&
+		(input.dryRun || (plan.puts.length === 0 && creates.created.length === 0))
+	) {
+		await input.stremioIndex.write(side.index);
+	}
 
-	if (input.dryRun) return dryRun(plan, creates, adapted.skipped);
+	if (input.dryRun) {
+		return dryRun(plan, creates, adapted.skipped, orderingsTruncated);
+	}
 
-	await datastorePut(input.stremio, [...plan.puts, ...creates.created.map(({ item }) => item)]);
-	const commands = await applyCommands(input.marquee, plan.commands);
+	const writeSubrequests = Math.max(0, remainingSubrequests - creates.lookups);
+	const { keptPuts, keptCreates, keptCommands, budgetTruncated } = fitWriteBudget(
+		plan,
+		creates.created,
+		input.snapshot,
+		writeSubrequests
+	);
+
+	const writtenItems = [...keptPuts, ...keptCreates.map(({ item }) => item)];
+	if (indexChangedBeforePut && writtenItems.length > 0) {
+		// Persist pre-put index before writing in case `datastorePut` fails mid-batch.
+		await input.stremioIndex.write(side.index);
+	}
+
+	await datastorePut(input.stremio, writtenItems);
+	if (writtenItems.length > 0) {
+		for (const item of writtenItems) {
+			side.index[item._id] = {
+				mtime: Date.parse(item._mtime ?? '') || 0,
+				type: item.type,
+				removed: item.removed,
+				temp: item.temp,
+				watched: item.state?.watched ?? '',
+				video_id: item.state?.video_id ?? ''
+			};
+		}
+		await input.stremioIndex.write(side.index);
+	}
+
+	const commands = await applyCommands(input.marquee, keptCommands);
 
 	// Recorded only now: a create is an agreement once Stremio holds the item, and the plan deliberately
 	// left it out so a create that never happened is planned again instead of being believed applied.
-	for (const { item, watched } of creates.created)
+	for (const { item, watched } of keptCreates)
 		plan.snapshot[item._id] = { removed: false, watched };
+
+	// A command Marquee refused was never applied, so revert its snapshot entry back to what was
+	// previously agreed (or remove it if none) so the next pass will re-evaluate it instead of
+	// treating the failed change as settled.
+	for (const { id } of commands.failed) restoreSnapshotEntry(plan.snapshot, input.snapshot, id);
 
 	// An ordering we already had that no longer fits the field Stremio holds is the catalogue having
 	// grown, so it is looked up again once. One fetched this pass is not dropped: it is current, so
 	// asking a second time gets the same answer and only spends the budget.
-	// shortcut: a field that still does not fit a *fresh* ordering — Cinemeta no longer lists a video
-	// Stremio counts — is looked up once every other pass, because nothing records that the look-up
-	// already failed. It heals when Stremio rewrites the field itself; a terminal marker would need a
-	// second storage key per series, and a stale one to know when to retry anyway.
 	await input.orderings.write(fetched);
 	await input.orderings.drop(plan.staleOrderings.filter((id) => known.has(id)));
-	await input.misses.write(creates.misses);
+	if (!missesEqual(previousMisses, creates.misses)) {
+		await input.misses.write(creates.misses);
+	}
 
 	// A refusal is per title, so the rest of the batch still applied; the ids are what makes a
 	// partial application visible instead of looking like a clean pass.
@@ -225,16 +292,27 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 				.join(', ')}`
 		);
 
+	const retryableFailure = commands.failed.some(({ code }) => code === 'upstream_unavailable');
+
 	return {
 		snapshot: plan.snapshot,
 		plan: null,
-		// A create the look-up ceiling left over is work owed, exactly like a put beyond `WRITES_MAX`.
-		truncated: plan.truncated || creates.deferred > 0,
+		// A create or write the subrequest/look-up ceiling left over is work owed, exactly like `WRITES_MAX`.
+		truncated:
+			plan.truncated ||
+			creates.deferred > 0 ||
+			orderingsTruncated ||
+			budgetTruncated ||
+			retryableFailure,
 		counts: {
-			applied: plan.puts.length + creates.created.length + commands.applied,
-			created: creates.created.length,
+			applied: keptPuts.length + keptCreates.length + commands.applied,
+			created: keptCreates.length,
 			conflicted: plan.conflicts.length + commands.failed.length,
-			skipped: adapted.skipped.noImdbId + adapted.skipped.noEpisodeState + creates.notOnPlatform
+			skipped:
+				adapted.skipped.noImdbId +
+				adapted.skipped.noEpisodeState +
+				plan.skippedMisses +
+				creates.notOnPlatform
 		}
 	};
 }
@@ -253,6 +331,8 @@ interface CreateOutcome {
 	notOnPlatform: number;
 	/** Creates the look-up ceiling left for a later pass. */
 	deferred: number;
+	/** Catalogue look-ups actually performed (spent subrequests). */
+	lookups: number;
 	/** The misses to record: the answers this pass got, plus the ones that still stand from before. */
 	misses: CatalogueMisses;
 }
@@ -269,18 +349,25 @@ async function createItems(
 	conflicts: Conflict[],
 	orderings: Map<string, string[]>,
 	misses: CatalogueMisses,
-	maxLookups: number
+	activeTitleIds: ReadonlySet<string>,
+	maxLookups: number,
+	nowMs: number,
+	nowIso: string
 ): Promise<CreateOutcome> {
-	// Rebuilt from what this pass saw, so a title that is now found clears its miss and one no longer
-	// in the create set stops being remembered at all.
-	const outcome: CreateOutcome = { created: [], notOnPlatform: 0, deferred: 0, misses: {} };
-	const fresh = freshMisses(misses, Date.now());
-	let lookups = 0;
+	const outcome: CreateOutcome = {
+		created: [],
+		notOnPlatform: 0,
+		deferred: 0,
+		lookups: 0,
+		misses: {}
+	};
+	const fresh = freshMisses(misses, nowMs);
+	// Preserve unexpired misses for all still-tracked titles (even past `CREATES_MAX`).
+	for (const [id, miss] of Object.entries(misses)) {
+		if (activeTitleIds.has(id) && fresh.has(id)) outcome.misses[id] = miss;
+	}
 
 	for (const title of titles) {
-		// Asked and answered recently, so the answer stands and this costs no subrequest — and because
-		// it costs none it is not deferred either, which is what stops a title Cinemeta will never carry
-		// from reporting the pass as truncated and following itself on every nudge window.
 		const missed = misses[title.id];
 		if (missed && fresh.has(title.id)) {
 			outcome.notOnPlatform += 1;
@@ -288,14 +375,14 @@ async function createItems(
 			continue;
 		}
 
-		if (lookups >= maxLookups) {
+		if (outcome.lookups >= maxLookups) {
 			outcome.deferred += 1;
 			continue;
 		}
 
 		const type = title.type === 'movie' ? 'movie' : 'series';
 		const lookup = await metaOf(cinemeta, type, title.id);
-		lookups += 1;
+		outcome.lookups += 1;
 
 		// An outage asked nothing, so nothing is recorded for it and the title is planned again next
 		// pass. Thrown rather than merged around, so the room's alarm backs off a catalogue that is
@@ -304,27 +391,30 @@ async function createItems(
 
 		if (lookup.outcome === 'missing') {
 			outcome.notOnPlatform += 1;
-			outcome.misses[title.id] = { at: new Date().toISOString() };
+			outcome.misses[title.id] = { at: nowIso };
 			continue;
 		}
 
+		delete outcome.misses[title.id];
 		const meta = lookup.meta;
 
 		// A movie's bitfield is indexed by its own id, so one bit needs no catalogue ordering.
 		if (type === 'movie') {
-			outcome.created.push(createItem(title, meta, [title.id]));
+			outcome.created.push(createItem(title, meta, [title.id], nowIso));
 			continue;
 		}
 
 		// Never created with an empty bitfield: without the ordering, the watched set has nowhere to sit.
+		// Remember as a miss so episodeless shows do not burn look-ups on every pass.
 		if (meta.videos.length === 0) {
 			conflicts.push({ id: title.id, reason: 'no-video-keys' });
+			outcome.misses[title.id] = { at: nowIso };
 			continue;
 		}
 
 		// Kept for the next pass as well, so a series added here never costs a second look-up.
 		orderings.set(title.id, meta.videos);
-		outcome.created.push(createItem(title, meta, meta.videos));
+		outcome.created.push(createItem(title, meta, meta.videos, nowIso));
 	}
 
 	return outcome;
@@ -334,12 +424,16 @@ async function createItems(
  * One item, complete enough for Stremio to render and to read back: a create is a `datastorePut` of a
  * whole item, so every field the merge would otherwise echo has to be supplied here instead.
  */
-function createItem(title: MarqueeTitle, meta: CinemetaMeta, keys: string[]): CreatedItem {
+function createItem(
+	title: MarqueeTitle,
+	meta: CinemetaMeta,
+	keys: string[],
+	now: string
+): CreatedItem {
 	// An episode the catalogue does not list has no bit to sit on, so it is dropped rather than guessed
 	// at — the same rule the merge applies to a union.
 	const universe = new Set(keys);
 	const watched = title.watched.filter((key) => universe.has(key));
-	const now = new Date().toISOString();
 
 	const item: LibraryItem = {
 		_id: title.id,
@@ -368,7 +462,8 @@ function createItem(title: MarqueeTitle, meta: CinemetaMeta, keys: string[]): Cr
 function dryRun(
 	plan: ReconcilePlan,
 	creates: CreateOutcome,
-	skipped: { noImdbId: number; noEpisodeState: number }
+	skipped: { noImdbId: number; noEpisodeState: number },
+	orderingsTruncated: boolean
 ): PassResult {
 	return {
 		snapshot: null,
@@ -391,10 +486,120 @@ function dryRun(
 			applied: plan.puts.length + creates.created.length + plan.commands.length,
 			created: creates.created.length,
 			conflicted: plan.conflicts.length,
-			skipped: skipped.noImdbId + skipped.noEpisodeState + creates.notOnPlatform
+			skipped:
+				skipped.noImdbId + skipped.noEpisodeState + plan.skippedMisses + creates.notOnPlatform
 		},
-		truncated: plan.truncated || creates.deferred > 0
+		truncated: plan.truncated || creates.deferred > 0 || orderingsTruncated
 	};
+}
+
+async function fetchOrderings(
+	cinemeta: CinemetaClient,
+	ids: string[]
+): Promise<Map<string, string[]>> {
+	const fetched = new Map<string, string[]>();
+	if (ids.length === 0) return fetched;
+
+	const results = new Array<string[]>(ids.length);
+	let cursor = 0;
+
+	const worker = async (): Promise<void> => {
+		while (cursor < ids.length) {
+			const index = cursor;
+			cursor += 1;
+			const id = ids[index] as string;
+			const lookup = await metaOf(cinemeta, 'series', id);
+			if (lookup.outcome === 'error') throw lookup.error;
+			results[index] = lookup.outcome === 'found' ? lookup.meta.videos : [];
+		}
+	};
+
+	await Promise.all(Array.from({ length: Math.min(META_CONCURRENCY, ids.length) }, () => worker()));
+
+	ids.forEach((id, index) => fetched.set(id, results[index] as string[]));
+	return fetched;
+}
+
+function fitWriteBudget(
+	plan: ReconcilePlan,
+	created: CreatedItem[],
+	previousSnapshot: Snapshot,
+	writeSubrequests: number
+): {
+	keptPuts: StremioItem[];
+	keptCreates: CreatedItem[];
+	keptCommands: typeof plan.commands;
+	budgetTruncated: boolean;
+} {
+	const maxPutItems = writeSubrequests * PUT_ITEMS_MAX;
+	const keptPuts = plan.puts.slice(0, maxPutItems);
+	const droppedPuts = plan.puts.slice(maxPutItems);
+	for (const item of droppedPuts) restoreSnapshotEntry(plan.snapshot, previousSnapshot, item._id);
+
+	const remainingPutItems = Math.max(0, maxPutItems - keptPuts.length);
+	const keptCreates = created.slice(0, remainingPutItems);
+	const droppedCreates = created.slice(remainingPutItems);
+
+	const putChunks =
+		keptPuts.length + keptCreates.length > 0
+			? Math.ceil((keptPuts.length + keptCreates.length) / PUT_ITEMS_MAX)
+			: 0;
+	const commandBudget = Math.max(0, writeSubrequests - putChunks) * COMMAND_BATCH_MAX;
+
+	const keptCommands: typeof plan.commands = [];
+	let expandedCount = 0;
+	let droppedCommandCount = 0;
+	for (const command of plan.commands) {
+		const cost = splitCommands([command]).length;
+		if (droppedCommandCount === 0 && expandedCount + cost <= commandBudget) {
+			keptCommands.push(command);
+			expandedCount += cost;
+		} else {
+			droppedCommandCount += 1;
+			restoreSnapshotEntry(plan.snapshot, previousSnapshot, command.id);
+		}
+	}
+
+	return {
+		keptPuts,
+		keptCreates,
+		keptCommands,
+		budgetTruncated: droppedPuts.length > 0 || droppedCreates.length > 0 || droppedCommandCount > 0
+	};
+}
+
+function restoreSnapshotEntry(target: Snapshot, previous: Snapshot, id: string): void {
+	const prior = previous[id];
+	if (prior) target[id] = prior;
+	else delete target[id];
+}
+
+function indexesEqual(a: StremioIndex | null, b: StremioIndex): boolean {
+	if (a === null) return false;
+	const keysA = Object.keys(a);
+	const keysB = Object.keys(b);
+	if (keysA.length !== keysB.length) return false;
+	return keysA.every((id) => {
+		const left = a[id];
+		const right = b[id];
+		return (
+			left !== undefined &&
+			right !== undefined &&
+			left.mtime === right.mtime &&
+			left.type === right.type &&
+			left.removed === right.removed &&
+			left.temp === right.temp &&
+			left.watched === right.watched &&
+			left.video_id === right.video_id
+		);
+	});
+}
+
+function missesEqual(a: CatalogueMisses, b: CatalogueMisses): boolean {
+	const keysA = Object.keys(a);
+	const keysB = Object.keys(b);
+	if (keysA.length !== keysB.length) return false;
+	return keysA.every((id) => a[id]?.at === b[id]?.at);
 }
 
 /**

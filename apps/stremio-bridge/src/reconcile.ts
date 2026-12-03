@@ -50,8 +50,9 @@ export interface StremioItem {
 	type: 'movie' | 'series' | 'channel' | 'tv';
 	temp: boolean;
 	removed: boolean;
+	_mtime?: string;
 	/** Read, never rebuilt. Absent on a body that is not the shape this type hopes for. */
-	state?: { watched?: string };
+	state?: { watched?: string; video_id?: string };
 }
 
 export interface ReconcileInput {
@@ -62,6 +63,13 @@ export interface ReconcileInput {
 	snapshot: Snapshot;
 	/** Catalogue ordering per series id (`tt…` → `['tt…:1:1', …]`): the bitfield is positional. */
 	videoKeys: Record<string, string[]>;
+	/**
+	 * Titles recently confirmed absent from the catalogue: skipped before `CREATES_MAX` so known
+	 * unaskable titles never consume create slots or trigger truncated spin loops.
+	 */
+	freshMissIds?: ReadonlySet<string>;
+	/** Timestamp stamped on `_mtime` for outgoing puts, kept pure for tests. */
+	nowIso?: string;
 	/**
 	 * The most writes one plan may carry, because a pass shares its invocation's subrequest ceiling.
 	 * Whatever is left over is planned again next pass — omitted, nothing is capped.
@@ -109,6 +117,8 @@ export interface ReconcilePlan {
 	 * catalogue only spends the pass's subrequests again for the same answer.
 	 */
 	staleOrderings: string[];
+	/** Creates skipped because they are already in the fresh-miss cache. */
+	skippedMisses: number;
 	/** The plan hit `maxWrites` or `CREATES_MAX`: the titles it left alone are planned again next pass. */
 	truncated: boolean;
 }
@@ -134,6 +144,8 @@ const mediaType = (type: StremioItem['type']): MediaType | null => {
 export function planReconcile(input: ReconcileInput): ReconcilePlan {
 	const titles = new Map(input.entries.map((entry) => [entry.id, entry]));
 	const items = new Map(input.items.map((item) => [item._id, item]));
+	const freshMissIds = input.freshMissIds ?? new Set<string>();
+	const nowIso = input.nowIso ?? new Date().toISOString();
 	const plan: ReconcilePlan = {
 		puts: [],
 		creates: [],
@@ -142,6 +154,7 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 		snapshot: { ...input.snapshot },
 		conflicts: [],
 		staleOrderings: [],
+		skippedMisses: 0,
 		truncated: false
 	};
 
@@ -186,6 +199,11 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 			// agree it is not in the library, and the snapshot has nothing left to record.
 			if (!title || title.removed) {
 				delete plan.snapshot[id];
+				continue;
+			}
+
+			if (freshMissIds.has(id)) {
+				plan.skippedMisses += 1;
 				continue;
 			}
 
@@ -241,13 +259,23 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 		}
 
 		if (agreed && !agrees(stremio, agreed)) {
-			// Stremio is not where we left it. That change reached Marquee through the inbound queue as
-			// the user's intent; writing over it here would replace a newer state with an older one.
-			//
-			// shortcut: the conflict never resolves on its own — this branch leaves the snapshot where it
-			// is, so the same divergence is reported every run until the inbound path catches up with
-			// Stremio, and if that path lost the event nothing ever will. A resolution rule needs the
-			// applied marker the Durable Object will own, so it is not invented here.
+			// If only Stremio moved additively while Marquee still matches the last agreement (e.g. a
+			// missed addon webhook or a watch from another client), push the non-destructive Stremio
+			// addition to Marquee instead of deadlocking. Destructive moves (removals, unwatched bits)
+			// or concurrent edits on both sides still conflict for explicit resolution.
+			const watchedSet = new Set(watched);
+			if (
+				marquee &&
+				agrees(marquee, agreed) &&
+				!stremio.removed &&
+				agreed.watched.every((key) => watchedSet.has(key))
+			) {
+				if (!budgeted()) continue;
+				plan.commands.push(listing(item, type, watched));
+				plan.snapshot[id] = stremio;
+				continue;
+			}
+
 			conflict('stremio-changed');
 			continue;
 		}
@@ -275,6 +303,7 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 			plan.snapshot[id] = target;
 			plan.puts.push({
 				...item,
+				_mtime: nowIso,
 				removed: target.removed,
 				temp: false,
 				state: { ...item.state, watched: encode(keys, merged) }
@@ -288,6 +317,15 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 		if (!stremio.removed) {
 			if (!budgeted()) continue;
 			plan.commands.push(listing(item, type, watched));
+			const watchedSet = new Set(watched);
+			if (
+				marquee &&
+				(item.temp ||
+					marquee.removed !== stremio.removed ||
+					marquee.watched.some((key) => !watchedSet.has(key)))
+			) {
+				plan.truncated = true;
+			}
 		}
 
 		plan.snapshot[id] = stremio;
@@ -359,9 +397,11 @@ function readWatched(serialized: string | undefined, keys: string[]): WatchedRea
 
 /** Same tombstone flag and same watched set. Order is the catalogue's, so compare as sets. */
 export function agrees(a: SnapshotItem, b: SnapshotItem): boolean {
-	if (a.removed !== b.removed || a.watched.length !== b.watched.length) return false;
-	const set = new Set(a.watched);
-	return b.watched.every((key) => set.has(key));
+	if (a.removed !== b.removed) return false;
+	const setA = new Set(a.watched);
+	const setB = new Set(b.watched);
+	if (setA.size !== setB.size) return false;
+	return [...setB].every((key) => setA.has(key));
 }
 
 /** `tt…:2:5` → the coordinate Marquee's command vocabulary speaks. Anything else names no episode. */

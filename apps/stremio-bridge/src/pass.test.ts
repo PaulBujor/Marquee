@@ -340,9 +340,53 @@ describe('reading Stremio by id', () => {
 		expect(written(account)[0]).toMatchObject({
 			_id: OTHER_SERIES,
 			name: 'Breaking Bad',
-			removed: true,
-			_mtime: '2024-01-01T00:00:00.000Z'
+			removed: true
 		});
+		expect(Date.parse(written(account)[0]?._mtime ?? '')).toBeGreaterThan(
+			Date.parse('2024-01-01T00:00:00.000Z')
+		);
+	});
+
+	it('does not conflict on Pass 2 after datastorePut updates stremio-index', async () => {
+		const account = stremioAccountApi({ authKey: AUTH_KEY, items: library() });
+		const catalogue = cinemetaApi({ series: { [SERIES]: KEYS, [OTHER_SERIES]: OTHER_KEYS } });
+		const entries = [
+			entry(),
+			entry({
+				imdbId: OTHER_SERIES,
+				tracking: { mediaId: 'media-3', status: 'watching', removed: true },
+				media: { id: 'media-3', type: 'show' },
+				episodes: [{ season: 1, episode: 1, watched: true }]
+			})
+		];
+		const { store: orderings } = memoryOrderings({ [SERIES]: KEYS, [OTHER_SERIES]: OTHER_KEYS });
+		const { store: missStore } = memoryMisses();
+		const index = memoryIndex(indexOf(library()));
+
+		const pass1 = await reconcilePass({
+			snapshot: agreed,
+			orderings,
+			misses: missStore,
+			stremioIndex: index.store,
+			stremio: { stremioApi: API, authKey: AUTH_KEY, fetchImpl: account.fetch },
+			cinemeta: { cinemetaApi: CATALOGUE, fetchImpl: catalogue.fetch },
+			marquee: { fetcher: marqueeApi({ entries }).fetcher, token: 'mqr_test' }
+		});
+		expect(pass1.counts).toEqual({ applied: 1, created: 0, conflicted: 0, skipped: 0 });
+
+		account.requests.length = 0;
+		const pass2 = await reconcilePass({
+			snapshot: pass1.snapshot ?? {},
+			orderings,
+			misses: missStore,
+			stremioIndex: index.store,
+			stremio: { stremioApi: API, authKey: AUTH_KEY, fetchImpl: account.fetch },
+			cinemeta: { cinemetaApi: CATALOGUE, fetchImpl: catalogue.fetch },
+			marquee: { fetcher: marqueeApi({ entries }).fetcher, token: 'mqr_test' }
+		});
+		expect(pass2.counts).toEqual({ applied: 0, created: 0, conflicted: 0, skipped: 0 });
+		expect(reads(account)).toEqual([]);
+		expect(written(account)).toEqual([]);
 	});
 
 	it('drops an id the change index no longer lists, so the merge sees it gone', async () => {
@@ -449,14 +493,19 @@ describe('adding a title only Marquee has', () => {
 	});
 
 	// Never a bitfield with nothing in it: without the ordering the watched set has nowhere to sit.
-	it('conflicts on a series the catalogue lists no videos for, and writes nothing', async () => {
-		const { pass, account } = run({ entries: [entry()], series: { [SERIES]: [] } });
+	it('conflicts on a series the catalogue lists no videos for, and caches it as a miss', async () => {
+		const first = run({ entries: [entry()], series: { [SERIES]: [] } });
 
-		const result = await pass;
+		const firstResult = await first.pass;
 
-		expect(written(account)).toEqual([]);
-		expect(result.counts).toEqual({ applied: 0, created: 0, conflicted: 1, skipped: 0 });
-		expect(result.snapshot).toEqual({});
+		expect(written(first.account)).toEqual([]);
+		expect(firstResult.counts).toEqual({ applied: 0, created: 0, conflicted: 1, skipped: 0 });
+		expect(firstResult.snapshot).toEqual({});
+
+		const second = run({ entries: [entry()], series: { [SERIES]: [] }, misses: first.misses() });
+		const secondResult = await second.pass;
+		expect(second.catalogue.requests).toEqual([]);
+		expect(secondResult.truncated).toBe(false);
 	});
 
 	// A create costs one catalogue look-up, so the same ceiling bounds them: what does not fit is owed.
@@ -682,12 +731,46 @@ describe('the per-pass caps', () => {
 
 		expect(first.catalogue.requests).toHaveLength(CATALOGUE_LOOKUPS_MAX);
 		expect(firstResult.counts.conflicted).toBe(2);
+		expect(firstResult.truncated).toBe(true);
 
 		const second = run({ items, series: catalogue, known: Object.fromEntries(first.orderings) });
 		const secondResult = await second.pass;
 
 		expect(second.catalogue.requests).toHaveLength(2);
 		expect(secondResult.counts.conflicted).toBe(0);
+		expect(secondResult.truncated).toBe(false);
+	});
+
+	it('reverts snapshot and flags follow-up when applyCommands reports upstream_unavailable', async () => {
+		const account = stremioAccountApi({
+			authKey: AUTH_KEY,
+			items: [libraryItem({ _id: MOVIE, state: { watched: [MOVIE] } })]
+		});
+		const fetcher = {
+			fetch: async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+				if ((init?.method ?? 'GET') === 'GET')
+					return Response.json({ entries: [], nextCursor: null });
+				return Response.json({
+					applied: 0,
+					unchanged: 0,
+					failed: [{ id: MOVIE, code: 'upstream_unavailable', reason: 'TMDB down' }]
+				});
+			}
+		} as unknown as Fetcher;
+
+		const result = await reconcilePass({
+			snapshot: {},
+			orderings: memoryOrderings().store,
+			misses: memoryMisses().store,
+			stremioIndex: memoryIndex().store,
+			stremio: { stremioApi: API, authKey: AUTH_KEY, fetchImpl: account.fetch },
+			cinemeta: { cinemetaApi: CATALOGUE },
+			marquee: { fetcher, token: 'mqr_test' }
+		});
+
+		expect(result.snapshot?.[MOVIE]).toBeUndefined();
+		expect(result.counts.conflicted).toBe(1);
+		expect(result.truncated).toBe(true);
 	});
 });
 
