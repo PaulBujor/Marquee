@@ -20,3 +20,17 @@ export async function nudgeRoom(
 		);
 	}
 }
+
+/** Clears a handle's room storage and alarm when unpaired, best effort. */
+export async function resetRoom(
+	rooms: DurableObjectNamespace<HandleRoom>,
+	handle: string
+): Promise<void> {
+	try {
+		await rooms.get(rooms.idFromName(handle)).reset();
+	} catch (error) {
+		console.warn(
+			`[room] ${shortHandle(handle)} reset failed (${error instanceof Error ? error.name : 'unknown error'})`
+		);
+	}
+}

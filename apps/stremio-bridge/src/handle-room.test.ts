@@ -21,7 +21,7 @@ import {
 	watchedBitfield
 } from './testing/stremio';
 
-const HANDLE = 'sbr_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGH';
+const HANDLE = 'sbr_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG';
 const SERIES = 'tt0944947';
 const KEYS = [`${SERIES}:1:1`, `${SERIES}:1:2`];
 
@@ -39,15 +39,25 @@ function fakeStorage() {
 			Array.isArray(key)
 				? new Map(key.filter((one) => values.has(one)).map((one) => [one, values.get(one)]))
 				: values.get(key),
-		put: async (key: string, value: unknown) => {
-			values.set(key, value);
+		put: async (keyOrEntries: string | Record<string, unknown>, value?: unknown) => {
+			if (typeof keyOrEntries === 'string') {
+				values.set(keyOrEntries, value);
+				return;
+			}
+			for (const [key, entry] of Object.entries(keyOrEntries)) values.set(key, entry);
 		},
 		delete: async (key: string | string[]) => {
 			for (const one of Array.isArray(key) ? key : [key]) values.delete(one);
 		},
+		deleteAll: async () => {
+			values.clear();
+		},
 		getAlarm: async () => alarms.at(-1) ?? null,
 		setAlarm: async (at: number) => {
 			alarms.push(at);
+		},
+		deleteAlarm: async () => {
+			alarms.length = 0;
 		}
 	};
 
@@ -223,27 +233,65 @@ describe('the re-arm', () => {
 		expect(armed()).toBeLessThanOrEqual(Date.now() + NUDGE_MS + 1_000);
 		expect(values.has('status')).toBe(true);
 	});
+
+	it('keeps a nudge that arrived >30s into a slow run without pushing it to the probe interval', async () => {
+		vi.useFakeTimers();
+		try {
+			const start = new Date('2026-01-01T00:00:00.000Z').getTime();
+			vi.setSystemTime(start);
+
+			const upstream = upstreams({
+				onCall: async (call) => {
+					if (call === 1) {
+						vi.setSystemTime(start + NUDGE_MS + 5_000);
+						await handle.nudge();
+					}
+				}
+			});
+			const { room: handle, armed, values } = room({ marquee: upstream.marquee });
+			vi.stubGlobal('fetch', upstream.fetch);
+
+			await handle.alarm();
+
+			expect(armed()).toBeLessThanOrEqual(Date.now() + NUDGE_MS + 1_000);
+			expect(values.get('force-pass')).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });
 
 describe('what a pass records', () => {
-	// Skipping is not a pass that found nothing to do: the status has to say the handle is idle.
-	it('records a skip for a handle that was never paired', async () => {
-		const { room: handle, values } = room({ bridge: null });
+	// Unpaired rooms purge all stored state and clear the alarm so abandoned handles stop spinning
+	// and cannot leak prior account state on re-pair.
+	it('purges storage and clears the alarm when a handle is unpaired', async () => {
+		const { room: handle, values, armed } = room({ bridge: null });
+		values.set('snapshot', { version: 1, items: { [SERIES]: { removed: false, watched: [] } } });
 
 		await handle.alarm();
 
-		// Not a failure — there is nothing to retry — but the skip is the log's to report, because a
-		// zero-count pass is otherwise indistinguishable from a pass that found nothing to do.
-		expect(values.get('status')).toMatchObject({ consecutiveFailures: 0, lastError: null });
+		expect(values.size).toBe(0);
+		expect(armed()).toBeNull();
 	});
 
-	// A rejected token never heals by being retried, so the room keeps re-arming but does no work —
-	// and the status has to say so, because zero counts and no error read as a healthy idle handle.
-	it('records a block for a handle whose token Marquee already rejected', async () => {
+	it('resets storage and alarm explicitly via reset()', async () => {
+		const { room: handle, values, armed } = room();
+		await handle.nudge();
+		values.set('status', { version: 2 });
+
+		await handle.reset();
+
+		expect(values.size).toBe(0);
+		expect(armed()).toBeNull();
+	});
+
+	// A rejected token never heals by being retried, so the room clears the alarm (waiting for a
+	// re-pair nudge) and records `blocked: 'auth-failed'` so the status explains why it stopped.
+	it('records a block and clears the alarm when Marquee already rejected the token', async () => {
 		const upstream = upstreams();
 		const fetch = vi.fn(upstream.fetch);
 		const marquee = vi.fn(upstream.marquee.fetch);
-		const { room: handle } = room({
+		const { room: handle, armed } = room({
 			bridge: { ...record, authFailedAt: '2024-02-01T00:00:00.000Z' },
 			marquee: { fetch: marquee } as unknown as Fetcher
 		});
@@ -254,6 +302,7 @@ describe('what a pass records', () => {
 		// Neither side is read: a rejected token is not a pass that failed again.
 		expect(fetch).not.toHaveBeenCalled();
 		expect(marquee).not.toHaveBeenCalled();
+		expect(armed()).toBeNull();
 		expect(await statusOf(handle)).toMatchObject({
 			blocked: 'auth-failed',
 			lastCounts: ZERO_COUNTS,
@@ -422,6 +471,26 @@ describe('the probe', () => {
 		expect(after.lastCounts).toEqual(before.lastCounts);
 	});
 
+	it('throttles idle probe status writes inside 10 minutes and refreshes afterward', async () => {
+		vi.useFakeTimers();
+		try {
+			const start = new Date('2026-01-01T00:00:00.000Z').getTime();
+			vi.setSystemTime(start);
+			const { room: handle } = await settled();
+			const initial = (await statusOf(handle)).lastProbeAt;
+
+			vi.setSystemTime(start + 2 * 60 * 1000);
+			await handle.alarm();
+			expect((await statusOf(handle)).lastProbeAt).toBe(initial);
+
+			vi.setSystemTime(start + 11 * 60 * 1000);
+			await handle.alarm();
+			expect((await statusOf(handle)).lastProbeAt).not.toBe(initial);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('runs a full pass when the sequence moved, and records what it planned against', async () => {
 		const { room: handle, values, upstream } = await settled();
 		upstream.sequence.value = 7;
@@ -527,10 +596,10 @@ describe('a dry run', () => {
 		).toBe(false);
 		// The one that matters: recording agreement for writes that never went out would make the next
 		// real pass believe they had been made.
-		expect(values.has('snapshot')).toBe(false);
+		expect(values.has('snapshot:meta')).toBe(false);
 		// The map of what was read is not an agreement, so it is recorded — and a preview dry run is how
 		// the delta channel gets exercised at all.
-		expect(values.has('stremio-index')).toBe(true);
+		expect(values.has('stremio-index:meta')).toBe(true);
 	});
 
 	it('records the plan it would have applied', async () => {
@@ -582,7 +651,7 @@ describe('a dry run', () => {
 		expect(
 			calls.some(({ url, method }) => url.endsWith('/api/v1/library') && method === 'POST')
 		).toBe(true);
-		expect(values.has('snapshot')).toBe(true);
+		expect(values.has('snapshot:meta')).toBe(true);
 	});
 });
 
@@ -607,7 +676,7 @@ describe('the change index', () => {
 		vi.stubGlobal('fetch', upstream.fetch);
 
 		await handle.alarm();
-		expect(values.has('stremio-index')).toBe(true);
+		expect(values.has('stremio-index:meta')).toBe(true);
 
 		// Only what the second pass does is under test here.
 		upstream.account.requests.length = 0;
@@ -625,7 +694,7 @@ describe('the change index', () => {
 		vi.stubGlobal('fetch', upstream.fetch);
 
 		await handle.alarm();
-		values.set('stremio-index', { version: 1, items: 'nope' });
+		values.set('stremio-index:meta', { version: 1, chunks: 'nope' });
 
 		upstream.account.requests.length = 0;
 		await handle.nudge();
@@ -732,10 +801,70 @@ describe('the snapshot', () => {
 		await writeSnapshot(storage, snapshot);
 
 		expect(await readSnapshot(storage)).toEqual(snapshot);
-		expect(values.has('snapshot')).toBe(true);
+		expect(values.has('snapshot:meta')).toBe(true);
+	});
+
+	it('shards large snapshots across multiple chunks and cleans up stale trailing chunks', async () => {
+		const { storage, values } = fakeStorage();
+		const big: Snapshot = Object.fromEntries(
+			Array.from({ length: 450 }, (_, i) => [
+				`tt${10_000_000 + i}`,
+				{ removed: false, watched: [] }
+			])
+		);
+
+		await writeSnapshot(storage, big);
+		expect(await readSnapshot(storage)).toEqual(big);
+		expect(values.get('snapshot:meta')).toEqual({ version: 1, chunks: 3 });
+		expect(values.has('snapshot:chunk:2')).toBe(true);
+
+		const small: Snapshot = { [SERIES]: { removed: false, watched: [KEYS[0]] } };
+		await writeSnapshot(storage, small);
+		expect(await readSnapshot(storage)).toEqual(small);
+		expect(values.get('snapshot:meta')).toEqual({ version: 1, chunks: 1 });
+		expect(values.has('snapshot:chunk:1')).toBe(false);
+		expect(values.has('snapshot:chunk:2')).toBe(false);
+	});
+
+	it('reads a legacy single-key snapshot seamlessly', async () => {
+		const { storage, values } = fakeStorage();
+		const snapshot: Snapshot = { [SERIES]: { removed: false, watched: [KEYS[0]] } };
+		values.set('snapshot', { version: 1, items: snapshot });
+
+		expect(await readSnapshot(storage)).toEqual(snapshot);
 	});
 
 	it('reads a handle that has never recorded one as empty', async () => {
 		expect(await readSnapshot(fakeStorage().storage)).toEqual({});
+	});
+
+	it('chunks ordering deletes at 128 keys when dropping >128 stale orderings', async () => {
+		const ids = Array.from({ length: 130 }, (_, i) => `tt${80_000_000 + i}`);
+		const items = ids.map((id) => {
+			const keys = [`${id}:1:1`, `${id}:1:2`];
+			const base = libraryItem({ _id: id, name: id, type: 'series' });
+			return {
+				...base,
+				state: {
+					...base.state,
+					video_id: keys[0],
+					watched: watchedBitfield(keys).encode([keys[0]])
+				}
+			};
+		});
+		const upstream = upstreams({ items, entries: [] });
+		const { room: handle, storage, values } = room({ marquee: upstream.marquee });
+		for (const id of ids) values.set(`ordering:${id}`, [`${id}:1:1`]);
+		const deleteSpy = vi.spyOn(storage, 'delete');
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await handle.alarm();
+
+		const orderingDeletes = deleteSpy.mock.calls.filter(
+			([arg]) => Array.isArray(arg) && arg.some((k) => String(k).startsWith('ordering:'))
+		);
+		expect(orderingDeletes.length).toBeGreaterThanOrEqual(2);
+		for (const [arg] of orderingDeletes) expect((arg as string[]).length).toBeLessThanOrEqual(128);
+		expect(values.has(`ordering:${ids[129]}`)).toBe(false);
 	});
 });

@@ -121,4 +121,24 @@ describe('the auth-failed stamp', () => {
 		await clearAuthFailed(kv, handle, { ...repaired, authFailedAt: 'stale' });
 		expect(await readBridge(kv, handle)).toEqual(repaired);
 	});
+
+	it('refuses to revert a same-owner re-pair whose stremioAuthKey rotated with unchanged createdAt', async () => {
+		const kv = memoryKv();
+		const handle = newHandle();
+		const original: BridgeRecord = { ...record, updatedAt: '2026-01-01T00:00:00.000Z' };
+		await writeBridge(kv, handle, original);
+
+		const rotated: BridgeRecord = {
+			...original,
+			stremioAuthKey: 'new-stremio-key',
+			updatedAt: '2026-02-01T00:00:00.000Z'
+		};
+		await writeBridge(kv, handle, rotated);
+
+		await markAuthFailed(kv, handle, original);
+		expect(await readBridge(kv, handle)).toEqual(rotated);
+
+		await clearAuthFailed(kv, handle, { ...original, authFailedAt: 'stale' });
+		expect(await readBridge(kv, handle)).toEqual(rotated);
+	});
 });
