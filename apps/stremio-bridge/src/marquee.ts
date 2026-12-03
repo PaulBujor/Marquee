@@ -20,8 +20,8 @@ const REQUEST_TIMEOUT_MS = 10_000;
 export const MARQUEE_INTERNAL = 'https://marquee.internal';
 
 /** The receiver's ceilings: an oversized batch, or one item naming too many episodes, is refused. */
-const BATCH_MAX = 500;
-const EPISODES_MAX = 500;
+export const COMMAND_BATCH_MAX = 20;
+export const EPISODES_MAX = 500;
 
 /**
  * A paged read this long is not a library, it is a cursor that never ends. It is also a term in the
@@ -134,6 +134,12 @@ export interface LibraryEntry {
  * rather than fetched by change, because a reconcile compares state, not events.
  */
 export async function listLibrary(client: MarqueeClient): Promise<LibraryEntry[]> {
+	return (await listLibraryWithPages(client)).entries;
+}
+
+export async function listLibraryWithPages(
+	client: MarqueeClient
+): Promise<{ entries: LibraryEntry[]; pages: number }> {
 	const entries: LibraryEntry[] = [];
 	let cursor: string | null = null;
 	let status = 0;
@@ -147,7 +153,7 @@ export async function listLibrary(client: MarqueeClient): Promise<LibraryEntry[]
 		if (!isPage(answer.body)) throw new MarqueeError(status, 'Marquee answered without a page');
 
 		entries.push(...answer.body.entries);
-		if (!answer.body.nextCursor) return entries;
+		if (!answer.body.nextCursor) return { entries, pages: page + 1 };
 		// A receiver that echoes or ignores the cursor would otherwise be paged until the Worker dies.
 		if (answer.body.nextCursor === cursor)
 			throw new MarqueeError(status, 'Marquee repeated a cursor');
@@ -160,8 +166,8 @@ export async function listLibrary(client: MarqueeClient): Promise<LibraryEntry[]
 
 /**
  * Applies every command, in as many requests as the receiver's ceilings need: one item per 500
- * episodes (as `queue.ts` splits the inbound intent) and one request per 500 items. A refusal is
- * the caller's to classify, but a batch it would refuse outright is never sent.
+ * episodes (as `queue.ts` splits the inbound intent) and one request per `COMMAND_BATCH_MAX` items.
+ * A refusal is the caller's to classify, but a batch it would refuse outright is never sent.
  */
 export async function applyCommands(
 	client: MarqueeClient,
@@ -169,7 +175,7 @@ export async function applyCommands(
 ): Promise<LibraryBatchResult> {
 	const total: LibraryBatchResult = { applied: 0, unchanged: 0, failed: [] };
 
-	for (const batch of chunk(items.flatMap(byEpisodes), BATCH_MAX)) {
+	for (const batch of chunk(splitCommands(items), COMMAND_BATCH_MAX)) {
 		const answer = await request(client, {
 			url: new URL(`${MARQUEE_INTERNAL}/api/v1/library`),
 			method: 'POST',
@@ -185,6 +191,11 @@ export async function applyCommands(
 	}
 
 	return total;
+}
+
+/** Expands commands whose episode list exceeds `EPISODES_MAX` into receiver-sized items. */
+export function splitCommands(items: readonly LibraryCommand[]): LibraryCommand[] {
+	return items.flatMap(byEpisodes);
 }
 
 /** One item per 500 episodes: the receiver refuses a command that names more, and applies nothing. */

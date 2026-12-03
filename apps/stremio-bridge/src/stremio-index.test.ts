@@ -108,6 +108,18 @@ describe('what a pass reads by id', () => {
 		expect(changedIds({ [MOVIE]: entry() }, [[MOVIE, MTIME]], [title()], snapshot())).toEqual([]);
 	});
 
+	it('asks for nothing when Marquee only un-watched a bit (retained by union)', () => {
+		const watchedSnapshot = { [MOVIE]: { removed: false, watched: [MOVIE] } };
+		expect(
+			changedIds(
+				{ [MOVIE]: entry({ watched: MOVIE }) },
+				[[MOVIE, MTIME]],
+				[title()],
+				watchedSnapshot
+			)
+		).toEqual([]);
+	});
+
 	it('gives up on the id list past the cap, rather than reading part of the library', () => {
 		const meta = Array.from({ length: CHANGED_IDS_MAX + 1 }, (_, index): [string, number] => [
 			`tt${index}`,

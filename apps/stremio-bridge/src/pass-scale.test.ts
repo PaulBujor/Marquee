@@ -8,8 +8,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import type { CatalogueMisses } from './cinemeta';
-import type { LibraryEntry } from './marquee';
-import { PAGES_MAX, readSyncState } from './marquee';
+import { COMMAND_BATCH_MAX, type LibraryEntry, PAGES_MAX, readSyncState } from './marquee';
 import {
 	CATALOGUE_LOOKUPS_MAX,
 	type MissStore,
@@ -244,7 +243,7 @@ describe('the subrequest budget', () => {
 		expect(pass.counts).toEqual({ applied: WRITES_MAX, created: 0, conflicted: 0, skipped: 0 });
 		expect(pass.result.truncated).toBe(true);
 
-		// The measured sum, term by term: 1 + 20 + 2 + 10 + 15 = 48.
+		// The measured sum, term by term: 1 + 20 + 2 + 10 + 14 = 47 (leaving 3 for KV headroom = 50).
 		expect(pass.calls).toEqual({
 			probes: 1,
 			pages: PAGES_MAX,
@@ -252,14 +251,14 @@ describe('the subrequest budget', () => {
 			lookups: CATALOGUE_LOOKUPS_MAX,
 			putChunks: WRITES_MAX / 50,
 			batches: 0,
-			total: 48
+			total: 47
 		});
-		expect(pass.calls.total).toBeLessThanOrEqual(SUBREQUESTS_MAX);
+		expect(pass.calls.total + 3).toBeLessThanOrEqual(SUBREQUESTS_MAX);
 	});
 
 	// The other top: a plan of nothing but commands, which is what a library Stremio has and Marquee
-	// has never been told about produces. Two batches, not fifteen.
-	it('spends two command batches on that same budget', async () => {
+	// has never been told about produces.
+	it('spends command batches inside the subrequest budget', async () => {
 		const handle_ = handle({ items: range(WRITES_MAX).map((n) => movieItem(imdbIdOf(n))) });
 
 		const pass = await handle_.run([]);
@@ -271,10 +270,37 @@ describe('the subrequest budget', () => {
 			reads: 2,
 			lookups: 0,
 			putChunks: 0,
-			batches: Math.ceil(WRITES_MAX / 500),
-			total: 6
+			batches: Math.ceil(WRITES_MAX / COMMAND_BATCH_MAX),
+			total: 4 + Math.ceil(WRITES_MAX / COMMAND_BATCH_MAX)
 		});
-		expect(pass.calls.total).toBeLessThanOrEqual(SUBREQUESTS_MAX);
+		expect(pass.calls.total + 3).toBeLessThanOrEqual(SUBREQUESTS_MAX);
+	});
+
+	it('respects the 50-subrequest limit on mixed puts and multi-episode commands', async () => {
+		const putIds = range(500).map((n) => imdbIdOf(n)); // 10 put chunks
+		const cmdCount = 100; // 100 * 20? 5 batches at 20 each, or throttled by pages
+		const cmdIds = range(cmdCount).map((n) => imdbIdOf(500 + n));
+		// 20 pages + 2 reads + 1 probe + 3 KV = 26 spent → 24 write subrequests left (10 put chunks + 14 cmd batches = 280 cmds)
+		const fillerIds = range(PAGES_MAX * RECEIVER_PAGE_SIZE - putIds.length).map((n) =>
+			imdbIdOf(1000 + n)
+		);
+		const handle_ = handle({
+			items: [
+				...fillerIds.map(movieItem),
+				...putIds.map(movieItem),
+				...cmdIds.map((id) => libraryItem({ _id: id, state: { watched: [id] } }))
+			],
+			snapshot: settled([...fillerIds, ...putIds])
+		});
+
+		const pass = await handle_.run([
+			...fillerIds.map((id) => movieEntry(id)),
+			...putIds.map((id) => movieEntry(id, 'completed'))
+		]);
+
+		expect(pass.calls.total + 3).toBeLessThanOrEqual(SUBREQUESTS_MAX);
+		expect(pass.written).toEqual(putIds);
+		expect(pass.commands).toEqual(cmdIds);
 	});
 });
 
@@ -356,6 +382,30 @@ describe('a create backlog larger than one pass', () => {
 
 		expect(third.counts).toEqual({ applied: 5, created: 5, conflicted: 0, skipped: 10 });
 		expect(third.result.truncated).toBe(false);
+	});
+
+	it('does not spin or starve creates when cached misses exceed CREATES_MAX', async () => {
+		const missingCount = CREATES_MAX + 5;
+		const missing = range(missingCount).map((n) => imdbIdOf(n));
+		const realId = imdbIdOf(missingCount);
+		const now = new Date().toISOString();
+		const handle_ = handle({
+			movies: [realId],
+			misses: Object.fromEntries(missing.map((id) => [id, { at: now }]))
+		});
+		const entries = [...missing, realId].map((id) => movieEntry(id));
+
+		const pass = await handle_.run(entries);
+
+		expect(pass.written).toEqual([realId]);
+		expect(pass.counts).toEqual({
+			applied: 1,
+			created: 1,
+			conflicted: 0,
+			skipped: missingCount
+		});
+		expect(pass.result.truncated).toBe(false);
+		expect(Object.keys(handle_.misses())).toHaveLength(missingCount);
 	});
 });
 

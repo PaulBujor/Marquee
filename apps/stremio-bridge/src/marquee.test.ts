@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
 	applyCommands,
+	COMMAND_BATCH_MAX,
 	listLibrary,
 	MarqueeError,
 	PAGES_MAX,
@@ -358,12 +359,12 @@ describe('applyCommands', () => {
 	});
 
 	// The receiver refuses an oversized batch outright, and a refusal applies nothing at all.
-	it('splits a batch at the receiver’s ceiling and merges the results', async () => {
+	it('splits a batch at the client ceiling and merges the results', async () => {
 		const { fetcher, calls } = stubBinding({
 			[`${LIBRARY}`]: () => Response.json({ applied: 1, unchanged: 0, failed: [] })
 		});
 
-		const items = Array.from({ length: 501 }, (_, index) => ({
+		const items = Array.from({ length: COMMAND_BATCH_MAX + 1 }, (_, index) => ({
 			type: 'movie' as const,
 			id: `tt${1000 + index}`
 		}));
@@ -375,7 +376,7 @@ describe('applyCommands', () => {
 		});
 
 		expect(calls).toHaveLength(2);
-		expect(JSON.parse(String(calls[0]?.init?.body)).items).toHaveLength(500);
+		expect(JSON.parse(String(calls[0]?.init?.body)).items).toHaveLength(COMMAND_BATCH_MAX);
 		expect(JSON.parse(String(calls[1]?.init?.body)).items).toHaveLength(1);
 	});
 

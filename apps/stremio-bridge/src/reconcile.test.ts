@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+	agrees,
 	CREATES_MAX,
 	planReconcile,
 	type MarqueeTitle,
@@ -197,6 +198,34 @@ describe('Stremio moved', () => {
 		expect(result.conflicts).toEqual([{ id: SERIES, reason: 'stremio-changed' }]);
 		expect(result.puts).toEqual([]);
 		expect(result.snapshot[SERIES]).toEqual({ removed: false, watched: [] });
+	});
+
+	it('resolves a Stremio-only additive watch instead of deadlocking when Marquee still matches agreed', () => {
+		const result = plan({
+			items: [seriesItem({ watched: [KEYS[0], KEYS[1]] })],
+			entries: [title({ watched: [KEYS[0]] })],
+			snapshot: { [SERIES]: { removed: false, watched: [KEYS[0]] } }
+		});
+
+		expect(result.conflicts).toEqual([]);
+		expect(result.commands).toEqual([
+			{
+				type: 'show',
+				id: SERIES,
+				removed: false,
+				episodes: [
+					{ season: 1, episode: 1, watched: true },
+					{ season: 1, episode: 2, watched: true }
+				]
+			}
+		]);
+		expect(result.snapshot[SERIES]).toEqual({ removed: false, watched: [KEYS[0], KEYS[1]] });
+	});
+
+	it('treats duplicate keys in a watched array as unequal in agrees()', () => {
+		expect(
+			agrees({ removed: false, watched: ['k1', 'k2'] }, { removed: false, watched: ['k1', 'k1'] })
+		).toBe(false);
 	});
 });
 
@@ -470,5 +499,28 @@ describe('writing only what actually changed', () => {
 		expect(result.puts[0]).toMatchObject({ removed: false, temp: false });
 		expect(bitfield.decode(result.puts[0]?.state?.watched ?? '')).toEqual([KEYS[0]]);
 		expect(result.commands).toEqual([]);
+	});
+
+	it('skips freshMissIds before CREATES_MAX without truncating', () => {
+		const misses = Array.from({ length: CREATES_MAX + 5 }, (_, i) => `tt${60_000_000 + i}`);
+		const real = 'tt60999999';
+		const result = plan({
+			entries: [...misses, real].map((id) => title({ id, type: 'movie' })),
+			freshMissIds: new Set(misses)
+		});
+
+		expect(result.skippedMisses).toBe(misses.length);
+		expect(result.creates.map((c) => c.id)).toEqual([real]);
+		expect(result.truncated).toBe(false);
+	});
+
+	it('flags follow-up when initial listing leaves Marquee disagreements or temp items', () => {
+		const result = plan({
+			items: [seriesItem({ watched: [KEYS[0]], item: { temp: true, removed: true } })],
+			entries: [title({ watched: [KEYS[0], KEYS[1]] })]
+		});
+
+		expect(result.commands).toHaveLength(1);
+		expect(result.truncated).toBe(true);
 	});
 });
