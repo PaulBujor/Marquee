@@ -27,8 +27,10 @@ export interface BridgeRecord {
 	 * the record of which instance the token belongs to — never the address a request is sent to.
 	 */
 	marqueeUrl: string;
-	/** ISO timestamp of pairing. */
+	/** ISO timestamp of initial pairing. */
 	createdAt: string;
+	/** ISO timestamp of the latest pairing/key rotation on this handle. */
+	updatedAt?: string;
 	/**
 	 * Set when Marquee rejected the stored token. The bridge keeps failing identically until someone
 	 * pairs a new one, and this is the only place that state can live — so the configure page can say
@@ -80,7 +82,13 @@ export async function markAuthFailed(
 	if (bridge.authFailedAt) return;
 
 	const fresh = await readBridge(kv, handle);
-	if (fresh?.createdAt !== bridge.createdAt) return;
+	if (
+		!fresh ||
+		fresh.createdAt !== bridge.createdAt ||
+		fresh.updatedAt !== bridge.updatedAt ||
+		fresh.stremioAuthKey !== bridge.stremioAuthKey
+	)
+		return;
 
 	await writeBridge(kv, handle, { ...fresh, authFailedAt: new Date().toISOString() });
 }
@@ -92,7 +100,13 @@ export async function clearAuthFailed(
 	bridge: BridgeRecord
 ): Promise<void> {
 	const fresh = await readBridge(kv, handle);
-	if (fresh?.createdAt !== bridge.createdAt) return;
+	if (
+		!fresh ||
+		fresh.createdAt !== bridge.createdAt ||
+		fresh.updatedAt !== bridge.updatedAt ||
+		fresh.stremioAuthKey !== bridge.stremioAuthKey
+	)
+		return;
 
 	const cleared = { ...fresh };
 	delete cleared.authFailedAt;

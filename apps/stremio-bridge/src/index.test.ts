@@ -413,7 +413,10 @@ describe('pairing', () => {
 		const res = await call(`/configure/${handle}`, form({ marqueeToken: TOKEN }), bindings);
 
 		expect(res.status).toBe(200);
-		expect(await readBridge(bindings.BRIDGES, handle)).toEqual(record());
+		expect(await readBridge(bindings.BRIDGES, handle)).toMatchObject({
+			...record(),
+			updatedAt: expect.any(String)
+		});
 		// The key it keeps is still one Stremio has to accept before anything is written.
 		expect(fetch.mock.calls[0][0]).toBe(`${STREMIO}/datastoreMeta`);
 	});
@@ -474,7 +477,10 @@ describe('pairing', () => {
 	});
 
 	it('disconnects only for the holder of the token, and forgets the credentials', async () => {
-		const { handle, bindings } = await paired();
+		const rooms = fakeRooms();
+		const handle = newHandle();
+		const bindings = env(memoryKv(), fakeQueue().binding, rooms.binding);
+		await writeBridge(bindings.BRIDGES, handle, record());
 
 		const refused = await call(
 			`/configure/${handle}`,
@@ -483,6 +489,7 @@ describe('pairing', () => {
 		);
 		expect(refused.status).toBe(409);
 		expect(await readBridge(bindings.BRIDGES, handle)).not.toBeNull();
+		expect(rooms.reset).toEqual([]);
 
 		const ok = await call(
 			`/configure/${handle}`,
@@ -491,6 +498,7 @@ describe('pairing', () => {
 		);
 		expect(ok.status).toBe(200);
 		expect(await readBridge(bindings.BRIDGES, handle)).toBeNull();
+		expect(rooms.reset).toEqual([handle]);
 		expect((await call(`/${handle}/manifest.json`, undefined, bindings)).status).toBe(404);
 	});
 

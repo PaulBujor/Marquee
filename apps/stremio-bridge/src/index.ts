@@ -21,7 +21,7 @@ import {
 	writeBridge
 } from './bridges';
 import { pair, renderForm, renderResult } from './configure';
-import { nudgeRoom } from './nudge';
+import { nudgeRoom, resetRoom } from './nudge';
 import { type InboundMessage, consume } from './queue';
 import { readRoomStatus } from './room-status';
 
@@ -160,6 +160,7 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 
 	if (action === 'unpair') {
 		await deleteBridge(env.BRIDGES, handle);
+		await resetRoom(env.HANDLE_ROOM, handle);
 		return renderResult(url.host, handle, { unpaired: true });
 	}
 
@@ -191,7 +192,8 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 	// security gain — the token that proves ownership is unchanged.
 	await writeBridge(env.BRIDGES, handle, {
 		...result.record,
-		createdAt: existing?.createdAt ?? result.record.createdAt
+		createdAt: existing?.createdAt ?? result.record.createdAt,
+		updatedAt: new Date().toISOString()
 	});
 
 	// A freshly paired bridge has never been reconciled, and waiting for the next Stremio event

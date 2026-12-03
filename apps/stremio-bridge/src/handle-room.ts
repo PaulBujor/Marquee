@@ -42,18 +42,23 @@ import {
 	type BlockReason
 } from './pass-schedule';
 import type { Snapshot } from './reconcile';
-import {
-	STREMIO_INDEX_VERSION,
-	type StremioIndex,
-	type StremioIndexRecord,
-	readIndexRecord
-} from './stremio-index';
+import { STREMIO_INDEX_VERSION, type StremioIndex, readIndexRecord } from './stremio-index';
 
 const STATUS_KEY = 'status';
 const SNAPSHOT_KEY = 'snapshot';
+const SNAPSHOT_META_KEY = 'snapshot:meta';
+const snapshotChunkKey = (index: number): string => `snapshot:chunk:${index}`;
 
 /** Stremio's side as the last pass read it: what a delta compares the meta index against. */
 const STREMIO_INDEX_KEY = 'stremio-index';
+const STREMIO_INDEX_META_KEY = 'stremio-index:meta';
+const stremioIndexChunkKey = (index: number): string => `stremio-index:chunk:${index}`;
+
+/** Entries per sharded DO storage value so a large library never nears the 2 MiB value ceiling. */
+const SHARD_SIZE = 200;
+
+/** Throttle idle `STATUS_KEY` writes to once per 10 minutes instead of every 2-minute probe. */
+const PROBE_STATUS_WRITE_INTERVAL_MS = 10 * 60 * 1000;
 
 /** The titles the catalogue has answered that it does not carry, so a create is not re-asked. */
 const MISSES_KEY = 'catalogue-misses';
@@ -108,6 +113,12 @@ export class HandleRoom extends DurableObject<Env> {
 		await this.ctx.storage.setAlarm(alarmAt);
 	}
 
+	/** Clears all Durable Object state and alarms when a handle is unpaired. */
+	async reset(): Promise<void> {
+		await this.ctx.storage.deleteAlarm();
+		await this.ctx.storage.deleteAll();
+	}
+
 	async alarm(): Promise<void> {
 		// Armed before the run, not only after it: firing consumes the alarm, so an invocation killed
 		// mid-run — CPU or wall limit, a deploy, an eviction — would leave a handle with no alarm at all,
@@ -129,6 +140,28 @@ export class HandleRoom extends DurableObject<Env> {
 			error = thrown instanceof Error ? thrown.message : String(thrown);
 		}
 
+		const where = shortHandle(this.ctx.id.name ?? '');
+
+		// Unpaired handles purge all DO state (protecting against cross-account leakage on re-pair)
+		// and clear the alarm so neither unpaired nor auth-failed handles spin every 2 minutes forever.
+		if (error === null && outcome.kind === 'skipped') {
+			if (outcome.blocked === 'auth-failed') {
+				const ranAt = new Date().toISOString();
+				const status = afterRun(previous, ranAt, null, ZERO_COUNTS, null, 'auth-failed');
+				await this.ctx.storage.put(STATUS_KEY, status);
+				await this.ctx.storage.deleteAlarm();
+				console.log(`[room] ${where} pass skipped: Marquee rejected the token`);
+				return;
+			}
+
+			await this.ctx.storage.deleteAll();
+			await this.ctx.storage.deleteAlarm();
+			console.log(`[room] ${where} pass skipped: nothing to reconcile with`);
+			return;
+		}
+
+		const nudgedDuringRun = (await this.ctx.storage.get<boolean>(FORCE_KEY)) === true;
+
 		const counts = outcome.result?.counts ?? ZERO_COUNTS;
 		const plan = outcome.result?.plan ?? null;
 		const ranAt = new Date().toISOString();
@@ -139,7 +172,14 @@ export class HandleRoom extends DurableObject<Env> {
 			outcome.kind === 'probe'
 				? probed
 				: afterRun(probed, ranAt, error, counts, plan, outcome.blocked);
-		await this.ctx.storage.put(STATUS_KEY, status);
+
+		const shouldWriteStatus =
+			outcome.kind !== 'probe' ||
+			error !== null ||
+			previous.lastProbeAt === null ||
+			previous.blocked !== null ||
+			Date.now() - Date.parse(previous.lastProbeAt) >= PROBE_STATUS_WRITE_INTERVAL_MS;
+		if (shouldWriteStatus) await this.ctx.storage.put(STATUS_KEY, status);
 
 		// A truncated plan is work still owed, so it is followed on inside the nudge window — and forced,
 		// because the next alarm would otherwise probe an unchanged Marquee and never drain it. Not for a
@@ -147,26 +187,17 @@ export class HandleRoom extends DurableObject<Env> {
 		const owed = outcome.result?.truncated === true && plan === null;
 		if (owed) await this.ctx.storage.put(FORCE_KEY, true);
 
-		const delay = owed ? NUDGE_MS : rearmDelayMs(status.consecutiveFailures);
-		// A pending alarm earlier than the safety net is a nudge that arrived while the run was
-		// happening — the echo of the very change that prompted it — and that is fresher news than this
-		// schedule. Pushing it out would leave the user's own change waiting for a probe.
+		const delay = owed || nudgedDuringRun ? NUDGE_MS : rearmDelayMs(status.consecutiveFailures);
+		// A pending alarm earlier than the safety net is a nudge that arrived early in the run.
+		// If a nudge arrived late (after NUDGE_MS into a slow run), `nudgedDuringRun` keeps it in the
+		// nudge window rather than pushing it out to the probe interval or backoff.
 		const pending = await this.ctx.storage.getAlarm();
 		if (pending === null || pending >= safetyNetAt)
 			await this.ctx.storage.setAlarm(Date.now() + delay);
 
-		const where = shortHandle(this.ctx.id.name ?? '');
 		if (error)
 			console.error(
 				`[room] ${where} run failed (${status.consecutiveFailures} in a row): ${error}`
-			);
-		else if (outcome.kind === 'skipped')
-			console.log(
-				`[room] ${where} pass skipped: ${
-					outcome.blocked === 'auth-failed'
-						? 'Marquee rejected the token'
-						: 'nothing to reconcile with'
-				}`
 			);
 		else if (outcome.kind === 'ran')
 			console.log(
@@ -257,43 +288,146 @@ export class HandleRoom extends DurableObject<Env> {
 	}
 }
 
+interface ShardMeta {
+	version: number;
+	chunks: number;
+}
+
+function isShardMeta(value: unknown, expectedVersion: number): value is ShardMeta {
+	const meta = value as Partial<ShardMeta> | null;
+	return (
+		typeof meta === 'object' &&
+		meta !== null &&
+		meta.version === expectedVersion &&
+		typeof meta.chunks === 'number' &&
+		Number.isInteger(meta.chunks) &&
+		meta.chunks >= 0
+	);
+}
+
+async function deleteChunked(storage: DurableObjectStorage, keys: string[]): Promise<void> {
+	for (let index = 0; index < keys.length; index += ORDERING_GET_MAX) {
+		await storage.delete(keys.slice(index, index + ORDERING_GET_MAX));
+	}
+}
+
+async function putChunked(
+	storage: DurableObjectStorage,
+	entries: [string, unknown][]
+): Promise<void> {
+	for (let index = 0; index < entries.length; index += ORDERING_GET_MAX) {
+		await storage.put(Object.fromEntries(entries.slice(index, index + ORDERING_GET_MAX)));
+	}
+}
+
 /**
  * The agreement the merge was last able to reach; empty until a pass records one.
- *
- * shortcut: one storage value for the whole library, which a large and heavily-watched one can push
- * towards the per-value ceiling — and a `put` that throws leaves the agreement behind the writes
- * that already landed. Sharding it per title is the fix, exactly as the orderings below are; it
- * needs the current per-value limit confirmed first, because a snapshot written in pieces stops
- * being atomic.
+ * Sharded across `SHARD_SIZE`-entry keys so a large library never hits DO's 2 MiB value limit,
+ * with a fallback read for the legacy single-key layout.
  */
 export async function readSnapshot(storage: DurableObjectStorage): Promise<Snapshot> {
-	const record = await storage.get<SnapshotRecord>(SNAPSHOT_KEY);
+	const meta = await storage.get<unknown>(SNAPSHOT_META_KEY);
+	if (meta !== undefined) {
+		if (!isShardMeta(meta, SNAPSHOT_VERSION)) return {};
+		if (meta.chunks === 0) return {};
 
+		const keys = Array.from({ length: meta.chunks }, (_, i) => snapshotChunkKey(i));
+		const merged: Snapshot = {};
+		for (let index = 0; index < keys.length; index += ORDERING_GET_MAX) {
+			const batch = await storage.get<Snapshot>(keys.slice(index, index + ORDERING_GET_MAX));
+			for (const key of keys.slice(index, index + ORDERING_GET_MAX)) {
+				const chunk = batch.get(key);
+				if (!chunk || typeof chunk !== 'object') return {};
+				Object.assign(merged, chunk);
+			}
+		}
+		return merged;
+	}
+
+	const record = await storage.get<SnapshotRecord>(SNAPSHOT_KEY);
 	return record?.items ?? {};
 }
 
 export async function writeSnapshot(storage: DurableObjectStorage, items: Snapshot): Promise<void> {
-	await storage.put(SNAPSHOT_KEY, { version: SNAPSHOT_VERSION, items } satisfies SnapshotRecord);
+	const prevMeta = await storage.get<unknown>(SNAPSHOT_META_KEY);
+	const prevChunks = isShardMeta(prevMeta, SNAPSHOT_VERSION) ? prevMeta.chunks : 0;
+
+	const entries = Object.entries(items);
+	const chunkCount = Math.ceil(entries.length / SHARD_SIZE);
+	const writes: [string, unknown][] = [];
+	for (let index = 0; index < chunkCount; index += 1) {
+		writes.push([
+			snapshotChunkKey(index),
+			Object.fromEntries(entries.slice(index * SHARD_SIZE, (index + 1) * SHARD_SIZE))
+		]);
+	}
+	writes.push([
+		SNAPSHOT_META_KEY,
+		{ version: SNAPSHOT_VERSION, chunks: chunkCount } satisfies ShardMeta
+	]);
+	await putChunked(storage, writes);
+
+	const staleKeys: string[] = [SNAPSHOT_KEY];
+	for (let index = chunkCount; index < prevChunks; index += 1) {
+		staleKeys.push(snapshotChunkKey(index));
+	}
+	await deleteChunked(storage, staleKeys);
 }
 
 /**
- * The map a delta is computed against — a sibling of the snapshot, but written from what the pass
- * read rather than from what it agreed.
- *
- * shortcut: one value for the whole library, like the snapshot, so a large enough library approaches
- * the per-value ceiling; sharding it per item would make a pass a multi-get before it can decide
- * anything. Only a full pull (unparseable, or a version bump) ever rewrites all of it.
+ * The map a delta is computed against — a sibling of the snapshot, sharded per `SHARD_SIZE` entries,
+ * failing closed (`null`) if any shard or header is unreadable.
  */
 function stremioIndexStore(storage: DurableObjectStorage): StremioIndexStore {
 	return {
 		async read() {
+			const meta = await storage.get<unknown>(STREMIO_INDEX_META_KEY);
+			if (meta !== undefined) {
+				if (!isShardMeta(meta, STREMIO_INDEX_VERSION)) return null;
+				if (meta.chunks === 0) return {};
+
+				const keys = Array.from({ length: meta.chunks }, (_, i) => stremioIndexChunkKey(i));
+				const merged: StremioIndex = {};
+				for (let index = 0; index < keys.length; index += ORDERING_GET_MAX) {
+					const batch = await storage.get<unknown>(keys.slice(index, index + ORDERING_GET_MAX));
+					for (const key of keys.slice(index, index + ORDERING_GET_MAX)) {
+						const parsed = readIndexRecord({
+							version: STREMIO_INDEX_VERSION,
+							items: batch.get(key)
+						});
+						if (parsed === null) return null;
+						Object.assign(merged, parsed);
+					}
+				}
+				return merged;
+			}
+
 			return readIndexRecord(await storage.get<unknown>(STREMIO_INDEX_KEY));
 		},
 		async write(items: StremioIndex) {
-			await storage.put(STREMIO_INDEX_KEY, {
-				version: STREMIO_INDEX_VERSION,
-				items
-			} satisfies StremioIndexRecord);
+			const prevMeta = await storage.get<unknown>(STREMIO_INDEX_META_KEY);
+			const prevChunks = isShardMeta(prevMeta, STREMIO_INDEX_VERSION) ? prevMeta.chunks : 0;
+
+			const entries = Object.entries(items);
+			const chunkCount = Math.ceil(entries.length / SHARD_SIZE);
+			const writes: [string, unknown][] = [];
+			for (let index = 0; index < chunkCount; index += 1) {
+				writes.push([
+					stremioIndexChunkKey(index),
+					Object.fromEntries(entries.slice(index * SHARD_SIZE, (index + 1) * SHARD_SIZE))
+				]);
+			}
+			writes.push([
+				STREMIO_INDEX_META_KEY,
+				{ version: STREMIO_INDEX_VERSION, chunks: chunkCount } satisfies ShardMeta
+			]);
+			await putChunked(storage, writes);
+
+			const staleKeys: string[] = [STREMIO_INDEX_KEY];
+			for (let index = chunkCount; index < prevChunks; index += 1) {
+				staleKeys.push(stremioIndexChunkKey(index));
+			}
+			await deleteChunked(storage, staleKeys);
 		}
 	};
 }
@@ -334,11 +468,15 @@ function orderingStore(storage: DurableObjectStorage): OrderingStore {
 		},
 
 		async write(orderings) {
-			await Promise.all([...orderings].map(([id, keys]) => storage.put(orderingKey(id), keys)));
+			const entries: [string, string[]][] = [...orderings].map(([id, keys]) => [
+				orderingKey(id),
+				keys
+			]);
+			await putChunked(storage, entries);
 		},
 
 		async drop(ids) {
-			if (ids.length > 0) await storage.delete(ids.map(orderingKey));
+			if (ids.length > 0) await deleteChunked(storage, ids.map(orderingKey));
 		}
 	};
 }
