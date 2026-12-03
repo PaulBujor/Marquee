@@ -765,9 +765,9 @@ describe('a title the catalogue does not carry', () => {
 		expect(await statusOf(handle)).toMatchObject({ lastCounts: { created: 1 } });
 	});
 
-	// The user-visible half of #366: ten unaskable titles cost nothing, so the pass that only has a
-	// create left behind them is complete — and the room re-arms at the probe interval instead of
-	// following itself on every nudge window for a title Cinemeta will never answer for.
+	// Ten unaskable titles cost nothing, so the pass that only has a create left behind them is
+	// complete — and the room re-arms at the probe interval instead of following itself on every
+	// nudge window for a title Cinemeta will never answer for.
 	it('is complete once the misses cost no request, so the room re-arms on the probe interval', async () => {
 		const unaskable = Array.from(
 			{ length: CATALOGUE_LOOKUPS_MAX },

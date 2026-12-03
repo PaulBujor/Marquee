@@ -128,11 +128,20 @@ describe('a failed call', () => {
 		expect(failure).toMatchObject({ code: 0 });
 	});
 
-	it('is code -1 when the answer is not an envelope', async () => {
+	it('is code -1 when a 200 answer is not an envelope', async () => {
 		const fetchImpl = async () => new Response('<html>maintenance</html>');
 
 		await expect(datastoreMeta(client(fetchImpl as typeof fetch))).rejects.toMatchObject({
 			code: -1
+		});
+	});
+
+	it('preserves non-OK HTTP status codes on non-JSON error responses', async () => {
+		const fetchImpl = async () => new Response('<html>rate limited</html>', { status: 429 });
+
+		await expect(datastoreMeta(client(fetchImpl as typeof fetch))).rejects.toMatchObject({
+			code: 429,
+			message: 'Stremio answered HTTP 429'
 		});
 	});
 });

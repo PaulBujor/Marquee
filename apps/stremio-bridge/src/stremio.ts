@@ -151,6 +151,7 @@ async function call(
 	try {
 		response = await fetchImpl(`${client.stremioApi}/${name}`, {
 			method: 'POST',
+			redirect: 'manual',
 			headers: { 'content-type': 'application/json' },
 			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 			body: JSON.stringify({ authKey: client.authKey, collection: LIBRARY, ...body })
@@ -178,8 +179,11 @@ async function call(
 	}
 
 	// A body with neither `result` nor `error` is not an empty answer, it is a shape we do not read.
-	if (envelope?.result === undefined)
+	if (envelope?.result === undefined) {
+		if (!response.ok)
+			throw new StremioError(response.status, `Stremio answered HTTP ${response.status}`);
 		throw new StremioError(-1, 'Stremio answered in a shape we do not recognise');
+	}
 
 	return envelope.result;
 }

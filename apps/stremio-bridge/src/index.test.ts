@@ -103,6 +103,8 @@ describe('routing', () => {
 		const res = await call('/healthz');
 
 		expect(res.status).toBe(200);
+		expect(res.headers.get('cache-control')).toBe('no-store');
+		expect(res.headers.get('x-content-type-options')).toBe('nosniff');
 		expect(await res.json()).toEqual({ status: 'ok' });
 	});
 
@@ -124,6 +126,8 @@ describe('routing', () => {
 			const res = await call(path);
 
 			expect(res.status).toBe(302);
+			expect(res.headers.get('cache-control')).toBe('no-store');
+			expect(res.headers.get('access-control-allow-origin')).toBeNull();
 			expect(res.headers.get('location')).toMatch(/^\/configure\/sbr_[A-Za-z0-9_-]{43}$/);
 		}
 	});
@@ -181,6 +185,38 @@ describe('routing', () => {
 		);
 		expect(onLibrary.status).toBe(405);
 		expect(onLibrary.headers.get('allow')).toBe('GET, OPTIONS');
+
+		const onHealth = await call('/healthz', { method: 'POST' }, bindings);
+		expect(onHealth.status).toBe(405);
+		expect(onHealth.headers.get('allow')).toBe('GET, HEAD, OPTIONS');
+
+		const onRoot = await call('/', { method: 'POST' }, bindings);
+		expect(onRoot.status).toBe(405);
+		expect(onRoot.headers.get('allow')).toBe('GET, OPTIONS');
+
+		const onManifest = await call(`/${handle}/manifest.json`, { method: 'POST' }, bindings);
+		expect(onManifest.status).toBe(405);
+		expect(onManifest.headers.get('allow')).toBe('GET, OPTIONS');
+	});
+
+	it('rejects cross-origin POST /configure/:handle requests with 403', async () => {
+		const handle = newHandle();
+		const body = new FormData();
+		body.set('marqueeToken', TOKEN);
+
+		const crossOrigin = await call(`/configure/${handle}`, {
+			method: 'POST',
+			headers: { origin: 'https://evil.example' },
+			body
+		});
+		expect(crossOrigin.status).toBe(403);
+
+		const crossSite = await call(`/configure/${handle}`, {
+			method: 'POST',
+			headers: { 'sec-fetch-site': 'cross-site' },
+			body
+		});
+		expect(crossSite.status).toBe(403);
 	});
 });
 

@@ -21,8 +21,11 @@ export function headerOf(field: string): WatchedFieldHeader | null {
 	const parts = field.split(':');
 	if (parts.length < 3) return null;
 
-	const length = Number(parts[parts.length - 2]);
-	if (!Number.isInteger(length)) return null;
+	const rawLength = parts[parts.length - 2];
+	if (rawLength === undefined || !/^\d+$/.test(rawLength)) return null;
+
+	const length = Number(rawLength);
+	if (!Number.isSafeInteger(length) || length < 1) return null;
 
 	return { lastId: parts.slice(0, -2).join(':'), length };
 }
@@ -45,18 +48,33 @@ export function decode(field: string, keys: string[]): string[] | null {
 	// read as "nothing watched" and got written back over the user's history.
 	if (lastIndex < 0 || lastIndex > header.length - 1) return null;
 
+	const expectedBytes = Math.ceil(header.length / 8);
+	const maxInflated = expectedBytes + 64;
 	let bytes: Uint8Array;
 	try {
-		bytes = pako.inflate(base64ToBytes(field.slice(field.lastIndexOf(':') + 1)));
+		const compressed = base64ToBytes(field.slice(field.lastIndexOf(':') + 1));
+		const inflator = new pako.Inflate({ chunkSize: Math.min(16_384, maxInflated + 1) });
+		const chunks: Uint8Array[] = [];
+		let totalBytes = 0;
+		inflator.onData = (chunk: Uint8Array) => {
+			totalBytes += chunk.length;
+			if (totalBytes > maxInflated) throw new Error('watched field exceeds expected size');
+			chunks.push(chunk.slice());
+		};
+		inflator.push(compressed, true);
+		if (inflator.err !== 0) return null;
+		bytes = concatChunks(chunks, totalBytes);
 	} catch {
 		return null;
 	}
+
+	if (bytes.length < expectedBytes) return null;
 
 	// The field covered videos before the ones we still hold, so its bits start further along.
 	const offset = header.length - 1 - lastIndex;
 	const watched: string[] = [];
 	for (let index = offset; index < header.length; index += 1) {
-		if ((bytes[index >> 3] & (1 << (index & 7))) !== 0) watched.push(keys[index - offset]);
+		if (((bytes[index >> 3] ?? 0) & (1 << (index & 7))) !== 0) watched.push(keys[index - offset]);
 	}
 
 	return watched;
@@ -64,6 +82,8 @@ export function decode(field: string, keys: string[]): string[] | null {
 
 /** `keys` and `watched`, packed into the field Stremio stores for this title. */
 export function encode(keys: string[], watched: Iterable<string>): string {
+	if (keys.length === 0) return '';
+
 	const set = new Set(watched);
 	const bytes = new Uint8Array(Math.ceil(keys.length / 8));
 	keys.forEach((key, index) => {
@@ -73,8 +93,21 @@ export function encode(keys: string[], watched: Iterable<string>): string {
 	return `${keys[keys.length - 1]}:${keys.length}:${bytesToBase64(pako.deflate(bytes))}`;
 }
 
+function concatChunks(chunks: Uint8Array[], totalBytes: number): Uint8Array {
+	if (chunks.length === 1) return chunks[0] as Uint8Array;
+	const out = new Uint8Array(totalBytes);
+	let offset = 0;
+	for (const chunk of chunks) {
+		out.set(chunk, offset);
+		offset += chunk.length;
+	}
+	return out;
+}
+
 function bytesToBase64(bytes: Uint8Array): string {
-	return btoa(String.fromCharCode(...bytes));
+	let binary = '';
+	for (const byte of bytes) binary += String.fromCharCode(byte);
+	return btoa(binary);
 }
 
 function base64ToBytes(base64: string): Uint8Array {

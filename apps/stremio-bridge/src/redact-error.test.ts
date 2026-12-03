@@ -20,6 +20,12 @@ describe('redactError', () => {
 		expect(redactError('rejected: Bearer mqr_secret_value')).toBe('rejected: [credential]');
 	});
 
+	it('redacts standalone mqr_/sbr_ tokens and authKey echoes', () => {
+		expect(redactError('token mqr_abc123 handle sbr_xyz789')).toBe('token [token] handle [token]');
+		expect(redactError('{"authKey":"secret_key_123"}')).toBe('{"authKey":"[credential]"}');
+		expect(redactError('bad authKey=secret_key_123')).toBe('bad authKey=[credential]');
+	});
+
 	it('caps the length', () => {
 		expect(redactError('x'.repeat(500))?.length).toBe(200);
 	});

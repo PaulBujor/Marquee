@@ -340,7 +340,7 @@ describe('a create backlog larger than one pass', () => {
 		expect(created).toEqual(ids);
 	});
 
-	// #366: ten titles Cinemeta does not carry ahead of a create backlog used to spend the whole
+	// Ten titles Cinemeta does not carry ahead of a create backlog used to spend the whole
 	// look-up ceiling every pass, so nothing behind them was ever planned and `truncated` stayed true
 	// — which re-armed the room every 30 seconds instead of the probe interval. A remembered miss
 	// costs no request, so the second pass reaches the creates.
