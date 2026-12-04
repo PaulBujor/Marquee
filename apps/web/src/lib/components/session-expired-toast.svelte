@@ -5,12 +5,19 @@
 	import { loginPathWithRedirect } from '#lib/redirect.js';
 	import { navigate } from '#lib/client/navigate.js';
 
+	const TOAST_ID = 'session-expired';
+
 	/** `duration: Infinity` because this is a *state*, not an event; `announced` keeps it to one toast. */
 	$effect(() => {
-		if (!session.expired || session.announced) return;
+		if (!session.expired) {
+			toast.dismiss(TOAST_ID);
+			return;
+		}
+		if (session.announced) return;
 		session.announced = true;
 
 		toast.error("You've been signed out", {
+			id: TOAST_ID,
 			description: 'Your session expired. Sign in again to keep syncing.',
 			duration: Infinity,
 			action: {

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
+	import { invalidateAll } from '$app/navigation';
 	import { browserSupportsWebAuthn, startAuthentication } from '@simplewebauthn/browser';
 	import * as Dialog from '#lib/components/ui/dialog/index.js';
 	import * as InputOTP from '#lib/components/ui/input-otp/index.js';
@@ -58,6 +59,7 @@
 				body: JSON.stringify({ response: authentication, redirectTo })
 			});
 			if (!verifyRes.ok) throw new Error(String(verifyRes.status));
+			await invalidateAll();
 			onSuccess();
 		} catch {
 			error = "That passkey didn't work. Try again or use your email.";
@@ -70,13 +72,16 @@
 	// hosting the dialog. `mode=standalone` asks for a code, which a dialog can actually use.
 	const trackRequest = () => {
 		busy = true;
-		return async ({ result }: { result: { type: string } }) => {
+		return async ({ result }: { result: { type: string; data?: { result?: string } } }) => {
 			busy = false;
-			if (result.type === 'success') {
+			if (result.type === 'success' && result.data?.result === 'sent') {
 				step = 'code';
 				return;
 			}
-			error = "We couldn't send a code. Try again.";
+			error =
+				result.type === 'success' && result.data?.result === 'rate_limited'
+					? 'Too many attempts — try again in a few minutes.'
+					: "We couldn't send a code. Try again.";
 		};
 	};
 

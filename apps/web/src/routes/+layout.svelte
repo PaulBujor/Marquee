@@ -127,17 +127,7 @@
 		document.documentElement.classList.toggle('dark', theme.isDark);
 	});
 
-	$effect(() => {
-		if (typeof window === 'undefined') return;
-		const mq = window.matchMedia('(prefers-color-scheme: dark)');
-		const handler = () => {
-			if (theme.mode === 'auto') {
-				document.documentElement.classList.toggle('dark', mq.matches);
-			}
-		};
-		mq.addEventListener('change', handler);
-		return () => mq.removeEventListener('change', handler);
-	});
+	// Keep `isDark` reactive in `+layout.svelte` via `theme.isDark` below.
 
 	let toastPosition = $state<'top-center' | 'bottom-center'>('bottom-center');
 	$effect(() => {

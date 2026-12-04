@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
 	import { prefersReducedMotion } from 'svelte/motion';
@@ -86,14 +87,15 @@
 		const publish = (height: number) => {
 			const space = `calc(${height}px + 1rem)`;
 			document.documentElement.style.setProperty('--tab-bar-live', space);
-			if (!compact) document.documentElement.style.setProperty('--tab-bar-space', space);
+			if (!untrack(() => compact))
+				document.documentElement.style.setProperty('--tab-bar-space', space);
 		};
 		// A ResizeObserver's first callback isn't guaranteed to arrive, and the API may not exist.
 		publish(el.offsetHeight);
 		const observer =
 			typeof ResizeObserver === 'undefined'
 				? null
-				: new ResizeObserver(([entry]) => publish(entry.contentRect.height));
+				: new ResizeObserver(() => publish(el.offsetHeight));
 		observer?.observe(el);
 		return () => {
 			observer?.disconnect();

@@ -16,6 +16,8 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Skeleton } from '#lib/components/ui/skeleton/index.js';
 	import { posterUrl } from '#lib/media.js';
+	import { navigate } from '#lib/client/navigate.js';
+	import { guardedWrite } from '#lib/client/write-guard.js';
 	import OfflineAction from '#lib/components/offline-action.svelte';
 	import {
 		getEpisodeWatches,
@@ -43,7 +45,17 @@
 	let { data }: { data: PageData } = $props();
 
 	const entry = $derived(data.entry);
-	const today = todayIso();
+	const today = $derived.by(() => {
+		void sync.revision;
+		return todayIso();
+	});
+	const linkedHref = $derived.by(() => {
+		const route = data.linkedTo?.route;
+		if (!route) return null;
+		return route.kind === 'custom'
+			? resolve('/custom/[id]', { id: route.id })
+			: resolve('/title/[type]/[id]', { type: route.type, id: route.id });
+	});
 
 	// TrackingState without a media record — the custom row is already in the local store.
 	const tracking = $derived.by(() => {
@@ -52,6 +64,7 @@
 	});
 	$effect(() => {
 		void sync.revision;
+		if (entry) tracking.updateType(entry.type);
 		tracking.load();
 	});
 	$effect(() => {
@@ -88,7 +101,14 @@
 		saving = true;
 		try {
 			// Same id — rewrites the entry; seasons/episodes rebuilt from form, server reconciles child rows.
-			await putCustomMedia(createCustomMedia(input, { id: entry.id }));
+			const ok = await guardedWrite(
+				() => putCustomMedia(createCustomMedia(input, { id: entry.id })),
+				{
+					source: 'custom-edit',
+					userMessage: "Couldn't save your changes on this device."
+				}
+			);
+			if (!ok) return;
 			sync.requestSync();
 			editOpen = false;
 			await invalidate('app:custom-media');
@@ -134,7 +154,11 @@
 
 	async function decline() {
 		if (!entry) return;
-		await recordEvent('media.match_declined', entry.id, {});
+		const ok = await guardedWrite(() => recordEvent('media.match_declined', entry.id, {}), {
+			source: 'custom-match-decline',
+			userMessage: "Couldn't save your choice on this device."
+		});
+		if (!ok) return;
 		sync.requestSync();
 		matchOpen = false;
 		await invalidate('app:custom-media');
@@ -146,34 +170,44 @@
 		linking = targetId;
 		try {
 			// Seed the snapshot first: the channel needs identity to hydrate, and the title renders on arrival.
-			await putMedia($state.snapshot(mediaRecordFromSearch(candidate)));
-
-			const [row, watches] = await Promise.all([
+			const [row, watches, targetRow] = await Promise.all([
 				getTrackingByMediaId(entry.id),
-				getEpisodeWatches(entry.id)
+				getEpisodeWatches(entry.id),
+				getTrackingByMediaId(targetId)
 			]);
 			if (!row) return;
 
-			await recordEvents(
-				buildLinkEvents(
-					{
-						mediaId: entry.id,
-						status: row.status,
-						favorite: row.favorite,
-						rating: row.rating,
-						addedAt: row.addedAt,
-						statusUpdatedAt: row.statusUpdatedAt,
-						favoriteUpdatedAt: row.favoriteUpdatedAt,
-						ratingUpdatedAt: row.ratingUpdatedAt
-					},
-					watches,
-					{
-						targetId,
-						provider: 'tmdb',
-						externalId: tmdbExternalId(candidate.type, candidate.tmdbId)
-					}
-				)
+			const ok = await guardedWrite(
+				async () => {
+					await putMedia($state.snapshot(mediaRecordFromSearch(candidate)));
+					await recordEvents(
+						buildLinkEvents(
+							{
+								mediaId: entry.id,
+								status: row.status,
+								favorite: row.favorite,
+								rating: row.rating,
+								addedAt: row.addedAt,
+								statusUpdatedAt: row.statusUpdatedAt,
+								favoriteUpdatedAt: row.favoriteUpdatedAt,
+								ratingUpdatedAt: row.ratingUpdatedAt
+							},
+							watches,
+							{
+								targetId,
+								provider: 'tmdb',
+								externalId: tmdbExternalId(candidate.type, candidate.tmdbId),
+								removedUpdatedAt: targetRow?.removedUpdatedAt ?? 0
+							}
+						)
+					);
+				},
+				{
+					source: 'custom-link',
+					userMessage: "Couldn't link this entry on this device."
+				}
 			);
+			if (!ok) return;
 			sync.requestSync();
 			await goto(
 				resolve('/title/[type]/[id]', {
@@ -256,86 +290,104 @@
 		</div>
 
 		<section class="flex flex-col gap-3 border-t border-dashed border-border pt-4">
-			<p class="text-sm leading-relaxed text-muted-foreground">
-				This is your own entry — everything on it is what you typed, and it hasn't been matched to a
-				database entry. You can look for a match whenever you like; nothing is matched without you
-				saying so.
-			</p>
-
-			{#if !matchOpen}
-				{#if sync.online}
-					<Button
-						variant="outline"
-						class="w-full"
-						data-spec-ref="custom-entry-manual-link-button"
-						onclick={findMatches}
-					>
+			{#if data.linkedTo}
+				<p class="text-sm leading-relaxed text-muted-foreground">
+					{#if data.linkedTo.title}
+						This entry is already linked to <span class="font-medium text-foreground"
+							>{data.linkedTo.title}</span
+						>.
+					{:else}
+						This entry is already linked to a database title.
+					{/if}
+				</p>
+				{#if linkedHref}
+					<Button variant="outline" class="w-full" onclick={() => navigate(linkedHref)}>
 						<Link2Icon class="size-4" />
-						{declined ? 'Look for a match again' : 'Search for a match'}
+						View linked title
 					</Button>
-				{:else}
-					<OfflineAction message="Searching for a match needs a connection.">
-						Search for a match
-					</OfflineAction>
 				{/if}
 			{:else}
-				<div class="flex flex-col gap-2">
-					<h2 class="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-						Possible matches
-					</h2>
-					{#if searchingMatches}
-						<ul class="flex flex-col gap-3">
-							{#each [0, 1, 2] as i (i)}
-								<li class="flex items-center gap-3">
-									<Skeleton class="aspect-[2/3] w-10 rounded-sm" />
-									<div class="flex flex-1 flex-col gap-2">
-										<Skeleton class="h-4 w-1/2" />
-										<Skeleton class="h-3 w-1/4" />
-									</div>
-								</li>
-							{/each}
-						</ul>
-					{:else if matchError}
-						<p class="text-sm text-muted-foreground">
-							Couldn't reach the database just now. Try again in a moment.
-						</p>
-					{:else if candidates.length === 0}
-						<p class="text-sm text-muted-foreground">
-							Nothing matching “{entry.title}”. It stays your own entry — try again later, or edit
-							the title if it might be listed differently.
-						</p>
+				<p class="text-sm leading-relaxed text-muted-foreground">
+					This is your own entry — everything on it is what you typed, and it hasn't been matched to
+					a database entry. You can look for a match whenever you like; nothing is matched without
+					you saying so.
+				</p>
+
+				{#if !matchOpen}
+					{#if sync.online}
+						<Button
+							variant="outline"
+							class="w-full"
+							data-spec-ref="custom-entry-manual-link-button"
+							onclick={findMatches}
+						>
+							<Link2Icon class="size-4" />
+							{declined ? 'Look for a match again' : 'Search for a match'}
+						</Button>
 					{:else}
-						<ul class="flex flex-col">
-							{#each candidates as candidate (candidate.tmdbId)}
-								<li class="flex items-center gap-3 border-b border-border py-2 last:border-b-0">
-									<div class="w-10 shrink-0">
-										<PosterTile
-											type={candidate.type}
-											posterUrl={posterUrl(candidate.posterPath)}
-											alt={candidate.title}
-										/>
-									</div>
-									<div class="flex min-w-0 flex-1 flex-col">
-										<span class="truncate text-sm font-medium">{candidate.title}</span>
-										<span class="text-xs text-muted-foreground">{candidate.year ?? '—'}</span>
-									</div>
-									<Button
-										size="sm"
-										class="shrink-0"
-										disabled={linking !== null}
-										onclick={() => link(candidate)}
-									>
-										Link
-									</Button>
-								</li>
-							{/each}
-						</ul>
+						<OfflineAction message="Searching for a match needs a connection.">
+							Search for a match
+						</OfflineAction>
 					{/if}
-					<div class="flex gap-2">
-						<Button variant="ghost" size="sm" onclick={decline}>None of these</Button>
-						<Button variant="ghost" size="sm" onclick={() => (matchOpen = false)}>Close</Button>
+				{:else}
+					<div class="flex flex-col gap-2">
+						<h2 class="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+							Possible matches
+						</h2>
+						{#if searchingMatches}
+							<ul class="flex flex-col gap-3">
+								{#each [0, 1, 2] as i (i)}
+									<li class="flex items-center gap-3">
+										<Skeleton class="aspect-[2/3] w-10 rounded-sm" />
+										<div class="flex flex-1 flex-col gap-2">
+											<Skeleton class="h-4 w-1/2" />
+											<Skeleton class="h-3 w-1/4" />
+										</div>
+									</li>
+								{/each}
+							</ul>
+						{:else if matchError}
+							<p class="text-sm text-muted-foreground">
+								Couldn't reach the database just now. Try again in a moment.
+							</p>
+						{:else if candidates.length === 0}
+							<p class="text-sm text-muted-foreground">
+								Nothing matching “{entry.title}”. It stays your own entry — try again later, or edit
+								the title if it might be listed differently.
+							</p>
+						{:else}
+							<ul class="flex flex-col">
+								{#each candidates as candidate (candidate.tmdbId)}
+									<li class="flex items-center gap-3 border-b border-border py-2 last:border-b-0">
+										<div class="w-10 shrink-0">
+											<PosterTile
+												type={candidate.type}
+												posterUrl={posterUrl(candidate.posterPath)}
+												alt={candidate.title}
+											/>
+										</div>
+										<div class="flex min-w-0 flex-1 flex-col">
+											<span class="truncate text-sm font-medium">{candidate.title}</span>
+											<span class="text-xs text-muted-foreground">{candidate.year ?? '—'}</span>
+										</div>
+										<Button
+											size="sm"
+											class="shrink-0"
+											disabled={linking !== null}
+											onclick={() => link(candidate)}
+										>
+											Link
+										</Button>
+									</li>
+								{/each}
+							</ul>
+						{/if}
+						<div class="flex gap-2">
+							<Button variant="ghost" size="sm" onclick={decline}>None of these</Button>
+							<Button variant="ghost" size="sm" onclick={() => (matchOpen = false)}>Close</Button>
+						</div>
 					</div>
-				</div>
+				{/if}
 			{/if}
 		</section>
 

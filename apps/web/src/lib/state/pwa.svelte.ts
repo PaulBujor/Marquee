@@ -32,7 +32,11 @@ class PwaState {
 
 	constructor() {
 		if (typeof window === 'undefined') return;
-		this.dismissed = localStorage.getItem(DISMISS_KEY) === '1';
+		try {
+			this.dismissed = localStorage.getItem(DISMISS_KEY) === '1';
+		} catch {
+			// Private browsing or disabled storage — keep default.
+		}
 
 		window.addEventListener('beforeinstallprompt', (e) => {
 			// Suppress Chrome's mini-infobar; we trigger install from our own UI.
@@ -63,7 +67,13 @@ class PwaState {
 
 	dismiss() {
 		this.dismissed = true;
-		if (typeof window !== 'undefined') localStorage.setItem(DISMISS_KEY, '1');
+		if (typeof window !== 'undefined') {
+			try {
+				localStorage.setItem(DISMISS_KEY, '1');
+			} catch {
+				// Ignore storage errors when quota/privacy blocks persistence.
+			}
+		}
 	}
 }
 

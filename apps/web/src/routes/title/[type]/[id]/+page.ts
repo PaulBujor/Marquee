@@ -1,6 +1,7 @@
 import { error, redirect } from '@sveltejs/kit';
 import { browser } from '$app/env';
 import { buildOfflineDetail, type OfflineTitle } from '#lib/client/media/offline-detail.js';
+import { session } from '#lib/client/session.svelte.js';
 import type { MediaDetail, SeasonDetail } from '#lib/server/tmdb/index.js';
 import type { PageLoad } from './$types';
 
@@ -43,6 +44,7 @@ async function fetchEnriched(
 			const data = (await res.json()) as { detail: MediaDetail; season: SeasonDetail | null };
 			return { status: 'ok', detail: data.detail, season: data.season };
 		}
+		if (res.status === 401 && browser) session.expire('title-load');
 		if (res.status === 404) return { status: 'notfound' };
 		return { status: 'error' };
 	} catch {

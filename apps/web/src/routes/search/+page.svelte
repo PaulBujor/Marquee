@@ -169,6 +169,10 @@
 	let offlineSearching = $state(false);
 	let offlineSeq = 0;
 	let offlineDebounce: ReturnType<typeof setTimeout> | undefined;
+	$effect(() => () => {
+		clearTimeout(debounce);
+		clearTimeout(offlineDebounce);
+	});
 	$effect(() => {
 		const q = query.trim();
 		if (sync.online) {

@@ -113,6 +113,7 @@
 	let anchor = $state(Date.now());
 	let query = $state('');
 	let ready = $state(false);
+	let restoreOpen = $state(false);
 	let busy = $state(false);
 	let status = $state('');
 	/** Set while the one-time fill of the account's older history is running. */
@@ -313,6 +314,10 @@
 		queueProjection(index);
 	});
 
+	$effect(() => () => {
+		if (projectTimer) clearTimeout(projectTimer);
+	});
+
 	async function project(target: number, mine: number): Promise<void> {
 		if (mine !== projecting) return;
 		if (warming) await warming;
@@ -476,6 +481,7 @@
 			const written = await restoreTitles(list);
 			sync.requestSync();
 			await load();
+			restoreOpen = false;
 			status = `Rewound ${list.length} title${list.length === 1 ? '' : 's'} — ${written} event${written === 1 ? '' : 's'} written.`;
 		} catch (err) {
 			console.error('history: rewind failed', err);
@@ -601,11 +607,6 @@
 					Back to now
 				</Button>
 			</div>
-
-			<p class="text-xs text-muted-foreground">
-				Drag, fling, or scroll the tape · ←/→ one event · PageUp/PageDown ten · Home = now, End =
-				the start · event {index} of {count}
-			</p>
 		{/if}
 	</section>
 
@@ -673,7 +674,7 @@
 						events, deletes nothing
 					</span>
 				</div>
-				<AlertDialog.Root>
+				<AlertDialog.Root bind:open={restoreOpen}>
 					<AlertDialog.Trigger class={buttonVariants({ size: 'sm' })} disabled={busy}>
 						Restore to this point
 					</AlertDialog.Trigger>

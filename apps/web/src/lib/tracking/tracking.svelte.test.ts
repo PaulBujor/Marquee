@@ -1,6 +1,13 @@
 import 'fake-indexeddb/auto';
 import { describe, expect, it } from 'vitest';
-import { getEpisodeWatches, getTrackingByMediaId, setActiveUser } from '#lib/client/idb/index.js';
+import {
+	getEpisodeWatches,
+	getTrackingByMediaId,
+	putCustomMedia,
+	recordEvent,
+	setActiveUser
+} from '#lib/client/idb/index.js';
+import { createCustomMedia } from '#lib/custom-media.js';
 import { TrackingState } from './tracking.svelte';
 import type { SeasonSummary } from './actions';
 
@@ -87,5 +94,39 @@ describe('TrackingState.markSeriesWatched / markSeasonWatched — readiness enfo
 				.map((e) => `${e.season}:${e.episode}`)
 				.sort()
 		).toEqual(['1:1', '1:2', '1:3']);
+	});
+});
+
+describe('TrackingState.updateType', () => {
+	it('updates the media type used when deriving status on load without a media snapshot', async () => {
+		const mediaId = 'custom-show-update-type';
+		await putCustomMedia(
+			createCustomMedia(
+				{
+					type: 'show',
+					title: 'Custom Show',
+					year: 2020,
+					overview: '',
+					seasons: [{ seasonNumber: 1, episodeCount: 1 }],
+					credits: []
+				},
+				{ id: mediaId, now: Date.UTC(2020, 0, 1) }
+			)
+		);
+		await recordEvent('tracking.added', mediaId, { status: 'watching' });
+		await recordEvent('episode.watched', mediaId, { season: 1, episode: 1 });
+
+		const state = new TrackingState(mediaId, null, [
+			{ seasonNumber: 1, episodeCount: 1, airDate: '2020-01-01' }
+		]);
+		state.updateInProduction(false);
+
+		// With null media, TrackingState starts as `'movie'`, which leaves status as `'watching'`.
+		await state.load();
+		expect(state.view).toMatchObject({ tracked: true, status: 'watching' });
+
+		state.updateType('show');
+		await state.load();
+		expect(state.view).toMatchObject({ tracked: true, status: 'completed' });
 	});
 });
