@@ -3,7 +3,7 @@ import { and, desc, eq, inArray, lt, or } from 'drizzle-orm';
 import { chunkIds } from '#lib/server/db/chunk.js';
 import type { createDb } from '#lib/server/db/index.js';
 import { episodeWatches, media, mediaExternalIds, tracking } from '#lib/server/db/schema.js';
-import type { MediaProvider, TrackingStatus } from '#lib/sync/events.js';
+import { trackingKey, type MediaProvider, type TrackingStatus } from '#lib/sync/events.js';
 
 type Db = ReturnType<typeof createDb>;
 
@@ -269,7 +269,7 @@ export async function readLibraryEntry(
 		.from(tracking)
 		.innerJoin(media, eq(media.id, tracking.mediaId))
 		.leftJoin(mediaExternalIds, imdbAlias)
-		.where(and(eq(tracking.userId, userId), eq(tracking.mediaId, mediaId)))
+		.where(eq(tracking.id, trackingKey(userId, mediaId)))
 		.limit(1);
 	if (!row) return null;
 

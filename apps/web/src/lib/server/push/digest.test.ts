@@ -695,4 +695,27 @@ describe('sendNewReleaseDigest', () => {
 		await sendNewReleaseDigest(db, {} as Env, NOW, sender);
 		expect(calls).toHaveLength(0);
 	});
+
+	it('chunks dueNamedTimezones queries when more than 100 distinct timezones are due', async () => {
+		const subRows = Array.from({ length: 120 }, (_, i) => ({
+			id: `sub-tz-${i}`,
+			userId: USER,
+			endpoint: `https://push.example/ep-${i}`,
+			p256dh: 'p256',
+			auth: 'auth',
+			deviceId: `dev-${i}`,
+			timezone: `Fallback/Zone-${i}`
+		}));
+		await db.insert(pushSubscriptions).values(subRows);
+
+		const { sender } = fakeSender();
+		// 09:00 UTC makes every unrecognised timezone (which falls back to UTC) due simultaneously.
+		const result = await sendNewReleaseDigest(
+			db,
+			{} as Env,
+			new Date('2026-07-27T09:00:00Z'),
+			sender
+		);
+		expect(result).toEqual({ dueUsers: 1, sent: 0, pruned: 0 });
+	});
 });

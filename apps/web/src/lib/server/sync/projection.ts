@@ -25,9 +25,9 @@ function runBatch(db: Db, statements: Statement[]): Promise<unknown[]> {
 	return db.batch(statements as unknown as [Statement, ...Statement[]]);
 }
 
-// One upsert-with-RETURNING, serialized by SQLite, so concurrent Worker invocations get disjoint blocks.
-async function reserveSequenceBlock(db: Db, userId: string, count: number): Promise<number> {
-	const [row] = await db
+// One upsert-with-RETURNING inside each batch, serialized by SQLite, so rollbacks leave zero sequence gaps.
+function reserveSequenceStatement(db: Db, userId: string, count: number): Statement {
+	return db
 		.insert(syncState)
 		.values({ userId, lastSequence: count })
 		.onConflictDoUpdate({
@@ -35,7 +35,6 @@ async function reserveSequenceBlock(db: Db, userId: string, count: number): Prom
 			set: { lastSequence: sql`${syncState.lastSequence} + ${count}` }
 		})
 		.returning({ lastSequence: syncState.lastSequence });
-	return row.lastSequence;
 }
 
 function trackingUpsert(
@@ -58,7 +57,7 @@ function trackingUpsert(
 		})
 		.onConflictDoUpdate({
 			target: tracking.id,
-			set: { ...fields, updatedAt: new Date(clock) },
+			set: { ...fields, updatedAt: sql`max(${tracking.updatedAt}, ${Math.floor(clock / 1000)})` },
 			setWhere: sql`${clock} >= ${clockColumn}`
 		});
 }
@@ -196,13 +195,20 @@ function earliestTrackingClocks(events: ServerEvent[]): Map<string, number> {
 	return earliest;
 }
 
-function insertEventStatement(db: Db, event: ServerEvent, origin: EventOrigin): Statement {
+function insertEventStatement(
+	db: Db,
+	userId: string,
+	event: EventEnvelope,
+	origin: EventOrigin,
+	receivedAt: number,
+	offsetFromHighWater: number
+): Statement {
 	return db
 		.insert(eventsTable)
 		.values({
 			id: event.id,
-			userId: event.userId,
-			sequence: event.sequence,
+			userId,
+			sequence: sql`(SELECT ${syncState.lastSequence} FROM ${syncState} WHERE ${syncState.userId} = ${userId}) - ${offsetFromHighWater}`,
 			type: event.type,
 			entityId: event.entityId,
 			payload: event.payload,
@@ -211,7 +217,7 @@ function insertEventStatement(db: Db, event: ServerEvent, origin: EventOrigin): 
 			apiTokenId: origin.apiTokenId ?? null,
 			schemaVersion: event.schemaVersion,
 			clientCreatedAt: event.clientCreatedAt,
-			serverReceivedAt: new Date(event.serverReceivedAt)
+			serverReceivedAt: new Date(receivedAt)
 		})
 		.onConflictDoNothing();
 }
@@ -225,7 +231,7 @@ export interface EventOrigin {
 	apiTokenId?: string | null;
 }
 
-// Log insert and projection share one batch, so a mid-way failure can't persist an event without its projection.
+// Sequence reservation, log insert and projection share each batch, so a failure rolls all three back cleanly.
 export async function applyEvents(
 	db: Db,
 	userId: string,
@@ -251,33 +257,66 @@ export async function applyEvents(
 	if (fresh.length === 0) return [];
 
 	fresh.sort((a, b) => a.clientCreatedAt - b.clientCreatedAt);
-	const highWater = await reserveSequenceBlock(db, userId, fresh.length);
-	const start = highWater - fresh.length + 1;
 	const receivedAt = Date.now();
+	const serverEvents: ServerEvent[] = [];
 
-	const serverEvents: ServerEvent[] = fresh.map((e, i) => ({
-		...e,
-		userId,
-		sequence: start + i,
-		serverReceivedAt: receivedAt
-	}));
+	let chunkEvents: EventEnvelope[] = [];
+	let chunkProjStmts: Statement[] = [];
+	let chunkFloors = new Map<string, number>();
 
-	let batch: Statement[] = [];
 	const flush = async () => {
-		if (batch.length > 0) {
-			await runBatch(db, batch);
-			batch = [];
+		if (chunkEvents.length === 0) return;
+		const count = chunkEvents.length;
+		const batch: Statement[] = [
+			reserveSequenceStatement(db, userId, count),
+			...chunkEvents.map((e, idx) =>
+				insertEventStatement(db, userId, e, origin, receivedAt, count - 1 - idx)
+			),
+			...chunkProjStmts,
+			...[...chunkFloors].map(([entityId, clock]) => addedAtFloor(db, userId, entityId, clock))
+		];
+		const [seqRows] = (await runBatch(db, batch)) as [{ lastSequence: number }[]];
+		const highWater = seqRows[0].lastSequence;
+		const start = highWater - count + 1;
+		for (let i = 0; i < count; i++) {
+			serverEvents.push({
+				...chunkEvents[i],
+				userId,
+				sequence: start + i,
+				serverReceivedAt: receivedAt
+			});
 		}
+		chunkEvents = [];
+		chunkProjStmts = [];
+		chunkFloors = new Map();
 	};
-	for (const event of serverEvents) {
-		const statements = [insertEventStatement(db, event, origin), ...projectEvent(db, event)];
-		if (batch.length > 0 && batch.length + statements.length > BATCH_STATEMENTS) await flush();
-		batch.push(...statements);
-	}
-	// After the rows exist: pull each one's `addedAt` down to the earliest clock in this push.
-	for (const [entityId, clock] of earliestTrackingClocks(serverEvents)) {
-		if (batch.length >= BATCH_STATEMENTS) await flush();
-		batch.push(addedAtFloor(db, userId, entityId, clock));
+
+	for (const event of fresh) {
+		const projStmts = projectEvent(db, {
+			...event,
+			userId,
+			sequence: 0,
+			serverReceivedAt: receivedAt
+		});
+		const isTracking = event.type.startsWith('tracking.');
+		const addsFloor = isTracking && !chunkFloors.has(event.entityId) ? 1 : 0;
+		const nextStatementCount =
+			1 +
+			(chunkEvents.length + 1) +
+			(chunkProjStmts.length + projStmts.length) +
+			chunkFloors.size +
+			addsFloor;
+		if (chunkEvents.length > 0 && nextStatementCount > BATCH_STATEMENTS) {
+			await flush();
+		}
+		chunkEvents.push(event);
+		chunkProjStmts.push(...projStmts);
+		if (isTracking) {
+			const prev = chunkFloors.get(event.entityId);
+			if (prev === undefined || event.clientCreatedAt < prev) {
+				chunkFloors.set(event.entityId, event.clientCreatedAt);
+			}
+		}
 	}
 	await flush();
 

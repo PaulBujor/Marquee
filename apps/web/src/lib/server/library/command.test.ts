@@ -327,6 +327,17 @@ describe('applyLibraryCommand', () => {
 
 		expect(event).toMatchObject({ userId: U1, entityId: MOVIE, sequence: 1 });
 	});
+
+	it('mints strictly increasing clientCreatedAt timestamps across multi-event commands', async () => {
+		const db = createTestDb();
+		await seed(db);
+
+		const events = await run(db, MOVIE, { status: 'watching', favorite: true, rating: 5 });
+
+		expect(events).toHaveLength(3);
+		expect(events[1].clientCreatedAt).toBeGreaterThan(events[0].clientCreatedAt);
+		expect(events[2].clientCreatedAt).toBeGreaterThan(events[1].clientCreatedAt);
+	});
 });
 
 describe('libraryCommandSchema', () => {

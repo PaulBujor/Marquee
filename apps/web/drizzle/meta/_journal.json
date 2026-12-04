@@ -239,6 +239,13 @@
       "when": 1795689592350,
       "tag": "0033_event_origin",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1796372042851,
+      "tag": "0034_audit_query_indexes",
+      "breakpoints": true
     }
   ]
 }

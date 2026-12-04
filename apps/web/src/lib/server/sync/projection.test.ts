@@ -377,4 +377,47 @@ describe('addedAt parity with the client projection', () => {
 		expect((await trackingRow(db)).addedAt.getTime()).toBe(live);
 		expect((await trackingRow(db)).addedAt.getTime()).toBe(JAN);
 	});
+
+	it('keeps tracking.updatedAt monotonic when an older field write wins its own clock column', async () => {
+		await applyEvents(db, USER, APP_ORIGIN, [
+			ev('tracking.status_changed', MID, { status: 'watching' }, 5_000)
+		]);
+		await applyEvents(db, USER, APP_ORIGIN, [
+			ev('tracking.favorite_toggled', MID, { favorite: true }, 1_000)
+		]);
+		const live = await trackingRow(db);
+		expect(live.favorite).toBe(true);
+		expect(live.updatedAt.getTime()).toBe(5_000);
+
+		await rebuildProjection(db, USER);
+		expect((await trackingRow(db)).updatedAt.getTime()).toBe(5_000);
+	});
+});
+
+describe('atomic sequence allocation and chunking', () => {
+	it('assigns contiguous sequences across multi-batch pushes and leaves no gap on batch rollback', async () => {
+		const batch = Array.from({ length: 65 }, (_, i) =>
+			ev('episode.watched', MID, { season: 1, episode: i + 1 }, 1_000 + i)
+		);
+		const applied = await applyEvents(db, USER, APP_ORIGIN, batch);
+		expect(applied).toHaveLength(65);
+		expect(applied.map((e) => e.sequence)).toEqual(Array.from({ length: 65 }, (_, i) => i + 1));
+
+		const originalBatch = db.batch.bind(db);
+		db.batch = (async () => {
+			throw new Error('simulated batch failure');
+		}) as typeof db.batch;
+		await expect(
+			applyEvents(db, USER, APP_ORIGIN, [
+				ev('episode.watched', MID, { season: 2, episode: 1 }, 2_000)
+			])
+		).rejects.toThrow('simulated batch failure');
+		db.batch = originalBatch;
+
+		// Next push continues cleanly at 66 with no sequence hole from the failed batch.
+		const next = await applyEvents(db, USER, APP_ORIGIN, [
+			ev('episode.watched', MID, { season: 2, episode: 1 }, 2_001)
+		]);
+		expect(next.map((e) => e.sequence)).toEqual([66]);
+	});
 });

@@ -1,0 +1,9 @@
+-- Down migration for 0034_audit_query_indexes.
+DROP INDEX IF EXISTS `tracking_user_added_at_id_idx`;
+DROP INDEX IF EXISTS `share_preview_warms_created_at_idx`;
+DROP INDEX IF EXISTS `notification_log_sent_at_idx`;
+DROP INDEX IF EXISTS `media_type_refreshed_at_idx`;
+DROP INDEX IF EXISTS `events_api_token_id_idx`;
+DROP INDEX IF EXISTS `events_user_origin_sequence_idx`;
+DROP INDEX IF EXISTS `email_change_tokens_expires_at_idx`;
+DROP INDEX IF EXISTS `share_previews_updated_at_idx`;

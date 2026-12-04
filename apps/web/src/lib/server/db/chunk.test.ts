@@ -68,4 +68,13 @@ describe('chunkRows', () => {
 	it('yields no chunks for an empty list', () => {
 		expect(chunkRows([])).toEqual([]);
 	});
+
+	it('derives the chunk size from the widest row rather than only the first row', () => {
+		const narrow = { a: 1 };
+		const wide = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [`c${i}`, i]));
+		const rows = [narrow, ...Array.from({ length: 9 }, () => wide)];
+		const chunks = chunkRows(rows);
+		expect(chunks).toHaveLength(2);
+		expect(chunks[0]).toHaveLength(5);
+	});
 });

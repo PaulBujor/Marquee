@@ -16,9 +16,13 @@ export function chunkIds<T>(ids: T[]): T[][] {
 	return chunkBySize(ids, ID_CHUNK);
 }
 
-/** Chunk size derives from the row's column count — a 50-row insert of an 8-column table is 400 params. */
+/** Chunk size derives from the widest row's column count — a 50-row insert of an 8-column table is 400 params. */
 export function chunkRows<T extends object>(rows: T[]): T[][] {
 	if (rows.length === 0) return [];
-	const paramsPerRow = Object.keys(rows[0]).length;
+	let paramsPerRow = 1;
+	for (const row of rows) {
+		const count = Object.keys(row).length;
+		if (count > paramsPerRow) paramsPerRow = count;
+	}
 	return chunkBySize(rows, Math.max(1, Math.floor(D1_MAX_BOUND_PARAMS / paramsPerRow)));
 }

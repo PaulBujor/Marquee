@@ -76,6 +76,31 @@ describe('deleteUser', () => {
 		expect(await db.select().from(adminAudit)).toHaveLength(0);
 	});
 
+	it('chunks >100 custom media rows during deleteUser and keeps audit row atomic with the purge', async () => {
+		const db = createTestDb();
+		await seed(db);
+		const extraMedia = Array.from({ length: 120 }, (_, i) => ({
+			id: `custom-media-${i}`,
+			type: 'show' as const,
+			title: `Show ${i}`,
+			ownerUserId: 'user-1'
+		}));
+		await db.insert(media).values(extraMedia);
+		await db.insert(seasons).values(extraMedia.map((m) => ({ mediaId: m.id, seasonNumber: 1 })));
+		await db
+			.insert(episodes)
+			.values(extraMedia.map((m) => ({ mediaId: m.id, seasonNumber: 1, episodeNumber: 1 })));
+
+		expect(await deleteUser(db, actor, 'user-1')).toEqual({
+			ok: true,
+			email: 'target@example.com'
+		});
+		expect(await db.select().from(media)).toHaveLength(0);
+		expect(await db.select().from(seasons)).toHaveLength(0);
+		expect(await db.select().from(episodes)).toHaveLength(0);
+		expect(await db.select().from(adminAudit)).toHaveLength(1);
+	});
+
 	it('allows deleting an admin when another active admin remains', async () => {
 		const db = createTestDb();
 		await seed(db);

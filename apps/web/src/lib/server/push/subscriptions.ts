@@ -5,6 +5,15 @@ import type { createDb } from '#lib/server/db/index.js';
 
 type Db = ReturnType<typeof createDb>;
 
+function isValidIanaTimeZone(tz: string): boolean {
+	try {
+		new Intl.DateTimeFormat(undefined, { timeZone: tz });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 export const pushSubscribeSchema = z.object({
 	endpoint: z
 		.string()
@@ -17,8 +26,12 @@ export const pushSubscribeSchema = z.object({
 	}),
 	deviceId: z.string().min(1).max(128),
 	deviceLabel: z.string().max(120).optional(),
-	// IANA timezone (e.g. `Europe/Madrid`); loosely bounded, resolved at send time.
-	timezone: z.string().max(64).optional()
+	timezone: z
+		.string()
+		.min(1)
+		.max(64)
+		.refine(isValidIanaTimeZone, 'timezone must be a valid IANA time zone')
+		.optional()
 });
 
 export type PushSubscribeInput = z.infer<typeof pushSubscribeSchema>;
