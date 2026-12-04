@@ -1,9 +1,13 @@
 import { eq } from 'drizzle-orm';
+import { waitUntil } from '#lib/server/bindings.js';
 import type { createDb } from '#lib/server/db/index.js';
-import { apiTokens, type ApiToken } from '#lib/server/db/schema.js';
+import { apiTokens, users, type ApiToken } from '#lib/server/db/schema.js';
 import { generateToken, hashToken } from '#lib/server/auth/tokens.js';
 
 type Db = ReturnType<typeof createDb>;
+
+/** Refresh `lastUsedAt` at most once per day to avoid writing on every API request. */
+export const TOKEN_LAST_USED_REFRESH_MS = 24 * 60 * 60 * 1000;
 
 export interface ApiTokenIdentity {
 	userId: string;
@@ -46,15 +50,33 @@ export async function authenticateApiToken(
 			id: apiTokens.id,
 			userId: apiTokens.userId,
 			scopes: apiTokens.scopes,
+			lastUsedAt: apiTokens.lastUsedAt,
 			expiresAt: apiTokens.expiresAt,
-			revokedAt: apiTokens.revokedAt
+			revokedAt: apiTokens.revokedAt,
+			userStatus: users.status
 		})
 		.from(apiTokens)
+		.innerJoin(users, eq(apiTokens.userId, users.id))
 		.where(eq(apiTokens.hash, await hashToken(match[1])))
 		.limit(1);
 
-	if (!row || row.revokedAt !== null) return null;
-	if (row.expiresAt !== null && row.expiresAt.getTime() <= Date.now()) return null;
+	const now = Date.now();
+	if (!row || row.revokedAt !== null || row.userStatus !== 'enabled') return null;
+	if (row.expiresAt !== null && row.expiresAt.getTime() <= now) return null;
+
+	if (!row.lastUsedAt || now - row.lastUsedAt.getTime() > TOKEN_LAST_USED_REFRESH_MS) {
+		const update = Promise.resolve(
+			db
+				.update(apiTokens)
+				.set({ lastUsedAt: new Date(now) })
+				.where(eq(apiTokens.id, row.id))
+		).catch((err) => console.error('api-token lastUsedAt update failed:', err));
+		try {
+			waitUntil(update);
+		} catch {
+			await update;
+		}
+	}
 
 	return { userId: row.userId, tokenId: row.id, scopes: row.scopes };
 }

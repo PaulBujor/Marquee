@@ -9,6 +9,14 @@ const IMAGE_TIMEOUT_MS = 10_000;
 /** `image.tmdb.org` sends no CORS headers, so bytes are proxied here; the size + path allow-list keeps it from being an open proxy. */
 const SIZES = new Set<string>(TMDB_IMAGE_SIZES);
 const PATH_RE = /^\/[A-Za-z0-9._-]+\.(jpg|jpeg|png|webp)$/i;
+// Restrict to safe raster formats — excludes `image/svg+xml` which could carry scripts.
+const ALLOWED_IMAGE_TYPES = new Set([
+	'image/jpeg',
+	'image/png',
+	'image/webp',
+	'image/avif',
+	'image/gif'
+]);
 
 export const GET: RequestHandler = async ({ url, locals }) => {
 	if (!locals.user) error(401, 'Unauthorized');
@@ -31,16 +39,17 @@ export const GET: RequestHandler = async ({ url, locals }) => {
 		error(502, 'Upstream image error');
 	}
 
-	const contentType = upstream.headers.get('content-type') ?? '';
-	if (!contentType.startsWith('image/')) {
-		console.error(`media/image: non-image content-type "${contentType}" for ${size}${path}`);
+	const rawType = upstream.headers.get('content-type') ?? '';
+	const contentType = rawType.split(';', 1)[0].trim().toLowerCase();
+	if (!ALLOWED_IMAGE_TYPES.has(contentType)) {
+		console.error(`media/image: disallowed content-type "${rawType}" for ${size}${path}`);
 		error(502, 'Upstream is not an image');
 	}
 
 	return new Response(upstream.body, {
 		headers: {
 			'content-type': contentType,
-			'cache-control': 'public, max-age=31536000, immutable'
+			'cache-control': 'private, max-age=31536000, immutable'
 		}
 	});
 };

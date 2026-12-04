@@ -41,5 +41,5 @@ export const POST: RequestHandler = async ({ locals, url, cookies, request }) =>
 
 	// Out-of-band, so a session that silently enrols its own passkey can't go unnoticed.
 	notifyPasskeyChange(locals.user, 'added', name);
-	return json({ ok: true }, { status: 201 });
+	return json({ ok: true }, { status: 201, headers: { 'cache-control': 'no-store' } });
 };

@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull } from 'drizzle-orm';
+import { and, count, desc, eq, isNull } from 'drizzle-orm';
 import type { createDb } from '#lib/server/db/index.js';
 import { apiTokens, type ApiToken } from '#lib/server/db/schema.js';
 
@@ -6,6 +6,9 @@ type Db = ReturnType<typeof createDb>;
 
 /** Label bound shared with the settings card's input. */
 export const API_TOKEN_LABEL_MAX = 60;
+
+/** Cap on non-revoked tokens per account to bound accumulation and misuse blast radius. */
+export const API_TOKENS_MAX_ACTIVE = 20;
 
 /** Last four characters of the row id — enough to tell tokens apart in the UI, never the secret. */
 const HINT_LENGTH = 4;
@@ -35,6 +38,15 @@ export function toApiTokenSummary(row: ApiTokenRow): ApiTokenSummary {
 		expiresAt: row.expiresAt?.getTime() ?? null,
 		revokedAt: row.revokedAt?.getTime() ?? null
 	};
+}
+
+/** Counts non-revoked tokens for the account so creation enforces the active cap. */
+export async function countActiveApiTokens(db: Db, userId: string): Promise<number> {
+	const [{ n }] = await db
+		.select({ n: count() })
+		.from(apiTokens)
+		.where(and(eq(apiTokens.userId, userId), isNull(apiTokens.revokedAt)));
+	return n;
 }
 
 /** The caller's own tokens only, newest first. */

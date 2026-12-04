@@ -2,10 +2,12 @@ import { env } from '#lib/server/bindings.js';
 import { fail, redirect } from '@sveltejs/kit';
 import {
 	CODE_TTL_MINUTES,
+	invalidateSession,
 	joinWaitlist,
 	LINK_TTL_MINUTES,
 	normalizeEmail,
 	requestSignIn,
+	SESSION_COOKIE,
 	sessionCookieDomain,
 	setSessionCookie,
 	verifyCode
@@ -155,6 +157,14 @@ export const actions: Actions = {
 			return fail(502, { codeError: SERVICE_UNAVAILABLE });
 		}
 		if (result.ok) {
+			const previous = cookies.get(SESSION_COOKIE);
+			if (previous) {
+				try {
+					await invalidateSession(locals.db, previous);
+				} catch (err) {
+					console.error('failed to invalidate prior session on reauth:', err);
+				}
+			}
 			setSessionCookie(
 				cookies,
 				result.token,

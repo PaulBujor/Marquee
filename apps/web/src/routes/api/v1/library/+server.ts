@@ -105,7 +105,7 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 		}
 	}
 
-	return json(result);
+	return json(result, { headers: { 'cache-control': 'no-store' } });
 };
 
 /** A page of the caller's library. The token is the only source of the user id. */
@@ -131,7 +131,8 @@ export const GET: RequestHandler = async ({ request, locals, url }) => {
 			await readLibraryPage(locals.db, identity.userId, {
 				limit,
 				cursor: url.searchParams.get('cursor')
-			})
+			}),
+			{ headers: { 'cache-control': 'no-store' } }
 		);
 	} catch (err) {
 		if (err instanceof InvalidLibraryCursorError)

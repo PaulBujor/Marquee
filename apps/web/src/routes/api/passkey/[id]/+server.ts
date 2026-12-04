@@ -22,5 +22,5 @@ export const DELETE: RequestHandler = async ({ locals, params }) => {
 		return problem(404, 'Passkey not found');
 
 	notifyPasskeyChange(locals.user, 'removed', target.name);
-	return json({ ok: true });
+	return json({ ok: true }, { headers: { 'cache-control': 'no-store' } });
 };

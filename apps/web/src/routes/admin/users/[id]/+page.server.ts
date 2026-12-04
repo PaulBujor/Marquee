@@ -16,6 +16,7 @@ import {
 } from '#lib/server/email/templates.js';
 
 const MIN_REASON = 5;
+const MAX_REASON = 500;
 
 export const load: PageServerLoad = async ({ locals, params }) => {
 	const actor = requireAdmin(locals.user);
@@ -48,6 +49,9 @@ export const actions: Actions = {
 		const reason = String((await request.formData()).get('reason') ?? '').trim();
 		if (reason.length < MIN_REASON) {
 			return fail(400, { reason, message: `Give a reason of at least ${MIN_REASON} characters.` });
+		}
+		if (reason.length > MAX_REASON) {
+			return fail(400, { reason, message: `Reason must be at most ${MAX_REASON} characters.` });
 		}
 
 		const result = await blockUser(
@@ -144,11 +148,12 @@ export const actions: Actions = {
 		if (!locals.db) error(503, 'Service unavailable');
 
 		const [target] = await locals.db
-			.select({ email: users.email })
+			.select({ email: users.email, status: users.status })
 			.from(users)
 			.where(eq(users.id, params.id))
 			.limit(1);
 		if (!target) error(404, 'Not found');
+		if (target.status !== 'blocked') return fail(400, { message: 'That account is not blocked.' });
 
 		await locals.db.batch([
 			locals.db

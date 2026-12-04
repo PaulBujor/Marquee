@@ -137,6 +137,53 @@ describe('requestSignIn', () => {
 			(await requestSignIn({ db, email: 'ip4@x.com', sender, ...base, ip: '5.5.5.5' })).kind
 		).toBe('rate_limited');
 	});
+
+	it('groups rotated IPv6 addresses in the same /64 when rate-limiting', async () => {
+		const { sender } = fakeSender();
+		for (let u = 0; u < 4; u++) await seedUser(db, `v6-${u}@x.com`, 'enabled');
+		for (let u = 0; u < 4; u++) {
+			for (let i = 0; i < 5; i++) {
+				await requestSignIn({
+					db,
+					email: `v6-${u}@x.com`,
+					sender,
+					...base,
+					ip: `2001:db8:abcd:1::${u * 5 + i + 1}`
+				});
+			}
+		}
+		await seedUser(db, 'v6-over@x.com', 'enabled');
+		expect(
+			(
+				await requestSignIn({
+					db,
+					email: 'v6-over@x.com',
+					sender,
+					...base,
+					ip: '2001:0db8:abcd:0001:ffff::99'
+				})
+			).kind
+		).toBe('rate_limited');
+	});
+
+	it('supersedes the companion magic link when a new sign-in is requested or the code is used', async () => {
+		await seedUser(db, 'comp@x.com', 'enabled');
+		const { sender, sent } = fakeSender();
+		await requestSignIn({ db, email: 'comp@x.com', sender, ...base, mode: 'browser' });
+		const firstLink = linkFromEmail(sent[0].html);
+		const firstCode = codeFromEmail(sent[0].html);
+
+		// A fresh request invalidates both the prior code and the prior magic link.
+		await requestSignIn({ db, email: 'comp@x.com', sender, ...base, mode: 'browser' });
+		expect(await verifyMagicLink(db, firstLink)).toEqual({ ok: false, reason: 'invalid' });
+		expect(await verifyCode(db, 'comp@x.com', firstCode)).toEqual({ ok: false, reason: 'invalid' });
+
+		// Consuming the second code also invalidates its companion magic link.
+		const secondLink = linkFromEmail(sent[1].html);
+		const secondCode = codeFromEmail(sent[1].html);
+		expect((await verifyCode(db, 'comp@x.com', secondCode)).ok).toBe(true);
+		expect(await verifyMagicLink(db, secondLink)).toEqual({ ok: false, reason: 'invalid' });
+	});
 });
 
 describe('verifyMagicLink', () => {

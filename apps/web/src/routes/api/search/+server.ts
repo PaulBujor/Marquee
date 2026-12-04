@@ -9,6 +9,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
 
 	const q = url.searchParams.get('q')?.trim() ?? '';
 	if (!q) return json({ results: [], degraded: false });
+	if (q.length > 200) error(400, 'Search query is too long.');
 
 	if (!env) error(503, 'Service unavailable.');
 	const apiKey = env.TMDB_API_KEY;

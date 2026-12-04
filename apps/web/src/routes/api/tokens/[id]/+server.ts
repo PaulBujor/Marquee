@@ -9,5 +9,5 @@ export const DELETE: RequestHandler = async ({ locals, params }) => {
 
 	const revoked = await revokeApiToken(locals.db, locals.user.id, params.id);
 	if (!revoked) return problem(404, 'Token not found');
-	return json({ token: revoked });
+	return json({ token: revoked }, { headers: { 'cache-control': 'no-store' } });
 };

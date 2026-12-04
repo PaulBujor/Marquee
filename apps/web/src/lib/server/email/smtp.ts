@@ -12,7 +12,10 @@ export class SmtpSender implements EmailSender {
 		this.transporter = nodemailer.createTransport({
 			host,
 			port,
-			secure: false
+			secure: false,
+			connectionTimeout: 10_000,
+			greetingTimeout: 10_000,
+			socketTimeout: 15_000
 		});
 	}
 

@@ -20,5 +20,5 @@
 	class="mx-auto grid w-full max-w-3xl grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4 px-5 pt-3 pb-tab-bar"
 >
 	<PasskeyCard email={data.user.email} />
-	<ApiTokensCard />
+	<ApiTokensCard email={data.user.email} />
 </main>

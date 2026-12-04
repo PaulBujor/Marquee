@@ -3,6 +3,7 @@ import { eq } from 'drizzle-orm';
 import { createTestDb } from '#lib/server/db/test-db.js';
 import {
 	apiTokens,
+	emailChangeTokens,
 	events,
 	loginTokens,
 	passkeyChallenges,
@@ -101,11 +102,35 @@ describe('purgeExpiredAuth', () => {
 		});
 		expect(await purgeExpiredAuth(db, NOW)).toEqual({
 			loginTokens: 0,
+			emailChangeTokens: 0,
 			sessions: 0,
 			passkeyChallenges: 0,
 			notifications: 0,
 			apiTokens: 0
 		});
+	});
+
+	it('purges expired email-change tokens older than the 1h rate window while keeping recent ones', async () => {
+		const user = await seedUser('ec@x.com');
+		await db.insert(emailChangeTokens).values([
+			{
+				id: 'ec-old',
+				userId: user.id,
+				newEmail: 'old@x.com',
+				tokenHash: await hashToken('111111'),
+				expiresAt: new Date(NOW - 2 * HOUR)
+			},
+			{
+				id: 'ec-recent',
+				userId: user.id,
+				newEmail: 'recent@x.com',
+				tokenHash: await hashToken('222222'),
+				expiresAt: new Date(NOW - 10 * 60 * 1000)
+			}
+		]);
+
+		expect(await purgeExpiredAuth(db, NOW)).toMatchObject({ emailChangeTokens: 1 });
+		expect((await db.select().from(emailChangeTokens)).map((r) => r.id)).toEqual(['ec-recent']);
 	});
 });
 

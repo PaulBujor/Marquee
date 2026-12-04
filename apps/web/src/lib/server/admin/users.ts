@@ -1,6 +1,6 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { createDb } from '#lib/server/db/index.js';
-import { sessions, users } from '#lib/server/db/schema.js';
+import { apiTokens, sessions, users } from '#lib/server/db/schema.js';
 import { auditStatement } from './audit.js';
 
 type Db = ReturnType<typeof createDb>;
@@ -40,13 +40,18 @@ export async function blockUser(
 		if (Number(row?.admins ?? 0) <= 1) return { ok: false, refusal: 'last-admin' };
 	}
 
-	// Sessions go in this batch, not after it: the status is only checked at sign-in, so a surviving session works until its cookie expires.
+	// Sessions and API tokens go in this batch: status checks also gate them, and revoking immediately cleans them up.
+	const now = new Date();
 	await db.batch([
 		db
 			.update(users)
-			.set({ status: 'blocked', blockedReason: reason, updatedAt: new Date() })
+			.set({ status: 'blocked', blockedReason: reason, updatedAt: now })
 			.where(eq(users.id, targetId)),
 		db.delete(sessions).where(eq(sessions.userId, targetId)),
+		db
+			.update(apiTokens)
+			.set({ revokedAt: now })
+			.where(and(eq(apiTokens.userId, targetId), isNull(apiTokens.revokedAt))),
 		auditStatement(db, {
 			actor,
 			action: 'user.block',

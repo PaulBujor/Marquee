@@ -37,16 +37,63 @@ function warnOnce(message: string): void {
 	console.warn(message);
 }
 
+/** Normalizes a client IP for rate-limit buckets: IPv4 verbatim, IPv6 expanded and masked to /64. */
+export function normalizeClientIp(ip: string | null | undefined): string | null {
+	const raw = ip?.trim();
+	if (!raw) return null;
+	const clean = raw.split('%', 1)[0];
+	if (!clean.includes(':')) return clean;
+
+	const halves = clean.split('::');
+	if (halves.length > 2) return clean;
+
+	const expandSide = (side: string): string[] | null => {
+		if (!side) return [];
+		const out: string[] = [];
+		for (const part of side.split(':')) {
+			if (part.includes('.')) {
+				const octets = part.split('.').map(Number);
+				if (octets.length === 4 && octets.every((o) => Number.isInteger(o) && o >= 0 && o <= 255)) {
+					out.push(((octets[0] << 8) | octets[1]).toString(16));
+					out.push(((octets[2] << 8) | octets[3]).toString(16));
+					continue;
+				}
+				return null;
+			}
+			if (!/^[0-9a-f]{1,4}$/i.test(part)) return null;
+			out.push(parseInt(part, 16).toString(16));
+		}
+		return out;
+	};
+
+	const left = expandSide(halves[0]);
+	const right = halves.length === 2 ? expandSide(halves[1]) : [];
+	if (!left || !right) return clean;
+
+	const missing = 8 - left.length - right.length;
+	if (missing < 0 || (halves.length === 1 && missing !== 0)) return clean;
+
+	const full = [...left, ...Array.from({ length: missing }, () => '0'), ...right];
+	// Unwrap IPv4-mapped addresses (`::ffff:a.b.c.d`) so unrelated IPv4 callers never share one /64 bucket.
+	if (
+		full[0] === '0' &&
+		full[1] === '0' &&
+		full[2] === '0' &&
+		full[3] === '0' &&
+		full[4] === '0' &&
+		full[5] === 'ffff'
+	) {
+		const hi = parseInt(full[6], 16);
+		const lo = parseInt(full[7], 16);
+		return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+	}
+	return `${full.slice(0, 4).join(':')}::/64`;
+}
+
 /** Deliberately **not** the session cookie: this runs before `authentication`, so any cookie here is caller-chosen. */
 export async function rateLimitKey(request: Request): Promise<string | null> {
-	const ip = request.headers.get('cf-connecting-ip');
-	if (!ip) return null;
-	if (!ip.includes(':')) return `ip:${ip}`;
-
-	// `::` expansion isn't worth resolving: any prefix of the written form still lands in the /64 a
-	// client actually rotates through.
-	const groups = ip.split(':');
-	return `ip:${groups.slice(0, 4).join(':')}::/64`;
+	const ip = normalizeClientIp(request.headers.get('cf-connecting-ip'));
+	return ip ? `ip:${ip}` : null;
 }
 
 /** The budget key for a verified caller: the account, so several people behind one NAT don't share a budget. */
@@ -107,6 +154,8 @@ export interface SyncEventBudgetResult {
  * either is rejected whole before anything is written, and the client replays that same batch (event
  * ids make the replay idempotent). Best-effort per isolate, like every window in this module.
  */
+const SYNC_EVENT_BUDGET_MAX_USERS = 5_000;
+
 export function syncEventBudget(
 	userId: string,
 	count: number,
@@ -115,7 +164,9 @@ export function syncEventBudget(
 	if (count <= 0) return { limited: false, retryAfterSec: 0 };
 
 	const longestWindowMs = SYNC_EVENT_WINDOWS[1].windowMs;
-	const charges = (syncEventCharges.get(userId) ?? []).filter((c) => now - c.at < longestWindowMs);
+	const existing = syncEventCharges.get(userId);
+	const charges = existing ? existing.filter((c) => now - c.at < longestWindowMs) : [];
+	if (existing && charges.length === 0) syncEventCharges.delete(userId);
 
 	for (const { windowMs, max } of SYNC_EVENT_WINDOWS) {
 		const inWindow = charges.filter((c) => now - c.at < windowMs);
@@ -123,12 +174,22 @@ export function syncEventBudget(
 		if (used + count <= max) continue;
 
 		// Only the oldest charge can free space, and only by ageing out of this window.
-		const oldest = Math.min(...inWindow.map((c) => c.at));
-		syncEventCharges.set(userId, charges);
+		const oldest = inWindow.length > 0 ? Math.min(...inWindow.map((c) => c.at)) : now;
+		if (charges.length > 0) syncEventCharges.set(userId, charges);
 		return {
 			limited: true,
 			retryAfterSec: Math.max(1, Math.ceil((oldest + windowMs - now) / 1000))
 		};
+	}
+
+	if (!syncEventCharges.has(userId) && syncEventCharges.size >= SYNC_EVENT_BUDGET_MAX_USERS) {
+		for (const [key, entries] of syncEventCharges) {
+			if (entries.every((c) => now - c.at >= longestWindowMs)) syncEventCharges.delete(key);
+		}
+		if (syncEventCharges.size >= SYNC_EVENT_BUDGET_MAX_USERS) {
+			const oldestKey = syncEventCharges.keys().next().value;
+			if (oldestKey !== undefined) syncEventCharges.delete(oldestKey);
+		}
 	}
 
 	charges.push({ at: now, count });

@@ -31,7 +31,7 @@ function layout(heading: string, body: string): string {
 }
 
 function codeBlock(code: string, margin = '24px 0'): string {
-	return `<p style="margin: ${margin}; font-size: 32px; font-weight: 700; letter-spacing: 8px; font-family: ui-monospace, 'SF Mono', Menlo, monospace;">${code}</p>`;
+	return `<p style="margin: ${margin}; font-size: 32px; font-weight: 700; letter-spacing: 8px; font-family: ui-monospace, 'SF Mono', Menlo, monospace;">${escapeHtml(code)}</p>`;
 }
 
 /** The link and code TTLs differ on purpose — see the auth module. */
@@ -41,13 +41,14 @@ export function renderMagicLinkAndCodeEmail(
 	linkTtlMinutes: number,
 	codeTtlMinutes: number
 ): string {
+	const safeUrl = escapeHtml(url);
 	return layout(
 		'Sign in to Marquee',
 		`<p>Click the button below to sign in. This link expires in ${linkTtlMinutes} minutes and can be used once.</p>
 		<p style="margin: 24px 0;">
-			<a href="${url}" style="background: ${BRAND}; color: #ffffff; padding: 12px 20px; border-radius: 10px; text-decoration: none; display: inline-block; font-size: 14px; font-weight: 500;">Sign in to Marquee</a>
+			<a href="${safeUrl}" style="background: ${BRAND}; color: #ffffff; padding: 12px 20px; border-radius: 10px; text-decoration: none; display: inline-block; font-size: 14px; font-weight: 500;">Sign in to Marquee</a>
 		</p>
-		<p style="${MUTED} word-break: break-all;">Or paste this link into your browser:<br />${url}</p>
+		<p style="${MUTED} word-break: break-all;">Or paste this link into your browser:<br />${safeUrl}</p>
 		<p style="margin: 24px 0 8px;">Prefer to type a code? Enter this in Marquee — it expires in ${codeTtlMinutes} minutes.</p>
 		${codeBlock(code, '0 0 24px')}
 		<p style="${MUTED}">${IGNORE_REQUEST}</p>`
@@ -95,6 +96,14 @@ export function renderPasskeyChangedEmail(action: 'added' | 'removed', name: str
 		'A passkey was removed from Marquee',
 		`<p>The passkey <strong>${label}</strong> can no longer sign in to your Marquee account.</p>
 		<p style="${MUTED}">If this wasn't you, someone else has access to your account: sign in with an email code and review the passkeys in Settings.</p>`
+	);
+}
+
+export function renderApiTokenCreatedEmail(label: string): string {
+	return layout(
+		'An API token was created for Marquee',
+		`<p>A new API token named <strong>${escapeHtml(label)}</strong> was created on your Marquee account.</p>
+		<p style="${MUTED}">If this wasn't you, revoke it right away in Settings → Security and review your active sessions.</p>`
 	);
 }
 

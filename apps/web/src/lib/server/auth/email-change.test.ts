@@ -1,8 +1,15 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { createTestDb } from '#lib/server/db/test-db.js';
-import { emailChangeTokens, loginTokens, sessions, users } from '#lib/server/db/schema.js';
+import {
+	apiTokens,
+	emailChangeTokens,
+	loginTokens,
+	sessions,
+	users
+} from '#lib/server/db/schema.js';
 import type { EmailSender } from '#lib/server/email/index.js';
+import { createApiToken } from '#lib/server/api/auth.js';
 import { deleteAccount } from './index';
 import { requestEmailChange, verifyEmailChange } from './email-change';
 import { createSession } from './session';
@@ -144,6 +151,32 @@ describe('requestEmailChange', () => {
 		expect(kinds.slice(0, 20).every((k) => k === 'sent')).toBe(true);
 		expect(kinds[20]).toBe('rate_limited');
 	});
+
+	it('rate-limits before revealing taken addresses and groups IPv6 /64 prefixes', async () => {
+		const user = await seedUser(db, 'probe@x.com');
+		await seedUser(db, 'secret@x.com');
+		const { sender } = fakeSender();
+		for (let i = 0; i < 5; i++) {
+			await requestEmailChange({
+				db,
+				user,
+				newEmail: `try${i}@x.com`,
+				sender,
+				ip: `2001:db8:1:2::${i}`
+			});
+		}
+		expect(
+			(
+				await requestEmailChange({
+					db,
+					user,
+					newEmail: 'secret@x.com',
+					sender,
+					ip: '2001:0db8:0001:0002:abcd::9'
+				})
+			).kind
+		).toBe('rate_limited');
+	});
 });
 
 describe('verifyEmailChange', () => {
@@ -171,6 +204,7 @@ describe('verifyEmailChange', () => {
 		expect(await db.select().from(sessions).where(eq(sessions.userId, user.id))).toHaveLength(3);
 
 		await requestEmailChange({ db, user, newEmail: 'new@x.com', sender });
+		const { row: apiTokenRow } = await createApiToken(db, user.id, 'laptop');
 		const result = await verifyEmailChange({
 			db,
 			user,
@@ -182,6 +216,8 @@ describe('verifyEmailChange', () => {
 		const remaining = await db.select().from(sessions).where(eq(sessions.userId, user.id));
 		expect(remaining).toHaveLength(1);
 		expect(remaining[0].id).toBe(await hashToken(keeper.token));
+		const [storedToken] = await db.select().from(apiTokens).where(eq(apiTokens.id, apiTokenRow.id));
+		expect(storedToken.revokedAt).not.toBeNull();
 	});
 
 	it('drops every session when no token is kept', async () => {
