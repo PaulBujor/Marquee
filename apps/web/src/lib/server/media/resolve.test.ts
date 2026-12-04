@@ -195,4 +195,59 @@ describe('resolveMediaIdOrHydrate', () => {
 		expect(rows).toHaveLength(1);
 		expect(results).toEqual([{ mediaId: rows[0].id }, { mediaId: rows[0].id }]);
 	});
+
+	it('rejects oversized or malformed external ids without calling TMDB', async () => {
+		const api = await createTestApi();
+		stub = installTmdbFetch();
+
+		for (const bad of ['t'.repeat(65), 'tt123', 'imdb/tt0133093', 'movie/abc']) {
+			expect(
+				await resolveMediaIdOrHydrate(api.db, tmdb(), { type: 'movie', externalId: bad })
+			).toEqual({ unresolved: true });
+		}
+		expect(stub.requested).toEqual([]);
+	});
+
+	it('refuses a stored IMDb alias whose media type differs from the requested type', async () => {
+		const api = await createTestApi();
+		stub = installTmdbFetch()
+			.on('/3/find/' + MATRIX_IMDB, FIND_MATRIX)
+			.on('/3/movie/603', MATRIX_DETAILS);
+
+		await resolveMediaIdOrHydrate(api.db, tmdb(), { type: 'movie', externalId: MATRIX_IMDB });
+		const requestsBefore = stub.requested.length;
+
+		expect(
+			await resolveMediaIdOrHydrate(api.db, tmdb(), { type: 'show', externalId: MATRIX_IMDB })
+		).toEqual({ unresolved: true });
+		expect(stub.requested.length).toBe(requestsBefore);
+	});
+
+	it('respects canHydrate on a cache miss while still resolving cache hits', async () => {
+		const api = await createTestApi();
+		stub = installTmdbFetch().on('/3/movie/603', MATRIX_DETAILS);
+
+		expect(
+			await resolveMediaIdOrHydrate(
+				api.db,
+				tmdb(),
+				{ type: 'movie', externalId: 'movie/603' },
+				{ canHydrate: () => false }
+			)
+		).toEqual({ capped: true });
+		expect(stub.requested).toEqual([]);
+
+		const stored = await resolveMediaIdOrHydrate(api.db, tmdb(), {
+			type: 'movie',
+			externalId: 'movie/603'
+		});
+		expect(
+			await resolveMediaIdOrHydrate(
+				api.db,
+				tmdb(),
+				{ type: 'movie', externalId: 'movie/603' },
+				{ canHydrate: () => false }
+			)
+		).toEqual(stored);
+	});
 });

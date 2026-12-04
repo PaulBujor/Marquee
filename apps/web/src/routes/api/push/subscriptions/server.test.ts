@@ -38,8 +38,8 @@ describe('GET /api/push/subscriptions', () => {
 
 	it('lists the caller’s subscriptions', async () => {
 		await upsertSubscription(db, USER, {
-			endpoint: 'https://push.example/ep-1',
-			keys: { p256dh: 'p256', auth: 'authsecret' },
+			endpoint: 'https://fcm.googleapis.com/fcm/send/ep-1',
+			keys: { p256dh: `B${'A'.repeat(86)}`, auth: 'AQEBAQEBAQEBAQEBAQEBAQ' },
 			deviceId: 'device-1',
 			deviceLabel: 'Chrome on Windows'
 		});

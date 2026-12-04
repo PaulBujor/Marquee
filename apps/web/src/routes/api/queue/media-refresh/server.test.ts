@@ -129,4 +129,25 @@ describe('POST /api/queue/media-refresh', () => {
 		const [row] = await db.select().from(media).where(eq(media.id, id));
 		expect(row.unavailableAt).not.toBeNull();
 	});
+
+	it('400s on malformed JSON or an invalid message body', async () => {
+		const db = createTestDb();
+		const invalidShape = await POST(
+			makeEvent({ db, body: { messages: [{ body: {}, attempts: 0 }] } })
+		);
+		expect(invalidShape.status).toBe(400);
+
+		const badJsonRequest = {
+			headers: { get: (name: string) => (name === 'x-cron-key' ? SECRET : null) },
+			json: async () => {
+				throw new SyntaxError('Unexpected token');
+			}
+		};
+		setTestBindings({ CRON_SECRET: SECRET, TMDB_API_KEY: 'tmdb-key' });
+		const badJson = await POST({
+			request: badJsonRequest,
+			locals: { db }
+		} as unknown as RequestEvent);
+		expect(badJson.status).toBe(400);
+	});
 });

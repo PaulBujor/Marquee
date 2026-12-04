@@ -11,11 +11,17 @@ import {
 	tracking,
 	users
 } from '#lib/server/db/schema.js';
+import { createApiToken } from '#lib/server/api/auth.js';
+import { syncEventBudget } from '#lib/server/http/rate-limit.js';
 import { deleteAccount } from '#lib/server/auth/index.js';
 import { LIBRARY_PAGE_MAX, type LibraryPage } from '#lib/server/library/read.js';
 import { episodeKey, seedMediaId, trackingKey } from '#lib/sync/events.js';
 import { GET, POST } from './+server';
-import { LIBRARY_BATCH_MAX, type LibraryBatchResult } from '#lib/server/library/batch.js';
+import {
+	BATCH_HYDRATE_MAX,
+	LIBRARY_BATCH_MAX,
+	type LibraryBatchResult
+} from '#lib/server/library/batch.js';
 
 const ALICE = 'user-alice';
 const BOB = 'user-bob';
@@ -31,6 +37,7 @@ beforeEach(async () => {
 afterEach(() => {
 	stub?.restore();
 	stub = undefined;
+	setTestBindings({ TMDB_API_KEY: 'test-key' });
 });
 
 async function seedMedia(id: string, over: Partial<typeof media.$inferInsert> = {}): Promise<void> {
@@ -487,5 +494,81 @@ describe('POST /api/v1/library event origin', () => {
 		expect(rows.length).toBeGreaterThan(0);
 		for (const row of rows)
 			expect(row).toMatchObject({ origin: 'api', apiTokenId: api.alice.row.id });
+	});
+
+	it('400s when a batch item id exceeds 64 characters', async () => {
+		const res = await postBatch({
+			body: { items: [{ type: 'movie', id: 'x'.repeat(65), status: 'want_to_watch' }] }
+		});
+		expect(res.status).toBe(400);
+	});
+
+	it('429s when APP_RATE_LIMITER rejects the caller on GET or POST', async () => {
+		setTestBindings({
+			TMDB_API_KEY: 'test-key',
+			APP_RATE_LIMITER: { limit: async () => ({ success: false }) } as never
+		});
+		const getRes = await api.call(GET, { path: '/api/v1/library', token: api.alice.token });
+		expect(getRes.status).toBe(429);
+		expect(getRes.headers.get('retry-after')).toBe('60');
+
+		const postRes = await postBatch({ body: { items: [] } });
+		expect(postRes.status).toBe(429);
+		expect(postRes.headers.get('retry-after')).toBe('60');
+	});
+
+	it('429s when syncEventBudget would be exceeded by the batch', async () => {
+		await seedMedia(MOVIE_A);
+		await seedMedia(MOVIE_B);
+		const budgetUserId = 'user-budget-batch';
+		await api.db.insert(users).values({ id: budgetUserId, email: 'bb@x.com', status: 'enabled' });
+		const { token } = await createApiToken(api.db, budgetUserId, 'budget');
+		syncEventBudget(budgetUserId, 1_999);
+
+		const res = await postBatch({
+			token,
+			body: {
+				items: [
+					{ type: 'movie', id: MOVIE_A, status: 'watching' },
+					{ type: 'movie', id: MOVIE_B, status: 'watching' }
+				]
+			}
+		});
+		expect(res.status).toBe(429);
+		expect(Number(res.headers.get('retry-after'))).toBeGreaterThanOrEqual(1);
+	});
+
+	it('caps uncached hydrations per batch at BATCH_HYDRATE_MAX', async () => {
+		stub = installTmdbFetch();
+		const total = BATCH_HYDRATE_MAX + 1;
+		for (let i = 1; i <= total; i++) {
+			const tmdbId = 50_000 + i;
+			stub.on(`/3/movie/${tmdbId}`, {
+				id: tmdbId,
+				title: `Movie ${tmdbId}`,
+				release_date: '2020-01-01',
+				external_ids: { imdb_id: null },
+				credits: { cast: [], crew: [] }
+			});
+		}
+
+		const items = Array.from({ length: total }, (_, i) => ({
+			type: 'movie' as const,
+			id: String(50_000 + i + 1),
+			status: 'want_to_watch' as const
+		}));
+
+		const res = await postBatch({ body: { items } });
+		expect(res.status).toBe(200);
+		const body = (await res.json()) as LibraryBatchResult;
+		expect(body.applied).toBe(BATCH_HYDRATE_MAX);
+		expect(body.failed).toEqual([
+			{
+				id: String(50_000 + total),
+				code: 'upstream_unavailable',
+				reason: expect.stringContaining('Batch hydration limit')
+			}
+		]);
+		expect(stub.requested).toHaveLength(BATCH_HYDRATE_MAX);
 	});
 });

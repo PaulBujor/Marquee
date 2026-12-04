@@ -308,6 +308,68 @@ describe('storeCustomMedia', () => {
 		expect(stored).toEqual([CUSTOM_ID]);
 		expect((await row(db, CUSTOM_ID)).title).toBe('newer');
 	});
+
+	it('does not overwrite seasons, episodes, or credits on another user’s media row', async () => {
+		await storeCustomMedia(
+			db,
+			OTHER,
+			[showPush({ title: 'Theirs', credits: [credit(PERSON_A, 'Theirs Dir', 'director')] })],
+			new Set([CUSTOM_ID])
+		);
+
+		const stored = await storeCustomMedia(
+			db,
+			USER,
+			[
+				showPush({
+					title: 'Hijacked',
+					seasons: [
+						{
+							seasonNumber: 9,
+							name: 'Season 9',
+							overview: '',
+							airDate: '1999-01-01',
+							posterPath: null,
+							episodeCount: 1
+						}
+					],
+					episodes: [
+						{
+							season: 9,
+							episode: 1,
+							name: 'X',
+							overview: '',
+							airDate: '1999-01-01',
+							runtime: null,
+							stillPath: null
+						}
+					],
+					credits: [credit(PERSON_B, 'Attacker', 'director')],
+					editedAt: T0 + 1
+				})
+			],
+			new Set([CUSTOM_ID])
+		);
+
+		expect(stored).toEqual([]);
+		expect((await row(db, CUSTOM_ID)).title).toBe('Theirs');
+		const sRows = await db.select().from(seasons).where(eq(seasons.mediaId, CUSTOM_ID));
+		expect(sRows.map((s) => s.seasonNumber).sort()).toEqual([1, 2]);
+		const eRows = await db.select().from(episodes).where(eq(episodes.mediaId, CUSTOM_ID));
+		expect(eRows).toHaveLength(4);
+		expect((await loadCredits(db, CUSTOM_ID)).map((c) => c.name)).toEqual(['Theirs Dir']);
+	});
+
+	it('bumps version when metadata like overview changes', async () => {
+		await storeCustomMedia(db, USER, [push()], new Set([CUSTOM_ID]));
+		await storeCustomMedia(
+			db,
+			USER,
+			[push({ overview: 'Updated overview.', editedAt: T0 + 1 })],
+			new Set([CUSTOM_ID])
+		);
+		expect((await row(db, CUSTOM_ID)).version).toBe(2);
+	});
 });
 
 describe('resolveMediaSync with custom media', () => {

@@ -28,7 +28,7 @@ export default defineConfig({
 					'style-src': ['self', 'unsafe-inline', 'https://fonts.googleapis.com'],
 					'font-src': ['self', 'https://fonts.gstatic.com'],
 					// data: for inline/blur placeholders; blob: for offline image blobs cached in
-					// IndexedDB (MRQ-111b); TMDB host for posters/backdrops/cast; YouTube host for
+					// IndexedDB; TMDB host for posters/backdrops/cast; YouTube host for
 					// click-to-load trailer thumbnails.
 					'img-src': [
 						'self',

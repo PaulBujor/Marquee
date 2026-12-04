@@ -2,7 +2,12 @@ import { json } from '@sveltejs/kit';
 import { z } from 'zod';
 import { env } from '#lib/server/bindings.js';
 import { authenticateApiToken } from '#lib/server/api/auth.js';
-import { problem, zodProblem } from '#lib/server/http/problem.js';
+import { problem, tooManyRequests, zodProblem } from '#lib/server/http/problem.js';
+import {
+	actorRateLimitKey,
+	syncEventBudget,
+	withinRateLimit
+} from '#lib/server/http/rate-limit.js';
 import {
 	applyLibraryCommand,
 	libraryCommandSchema,
@@ -15,6 +20,7 @@ import {
 } from '#lib/server/library/read.js';
 import { resolveTargetMediaId, type TargetMediaResult } from '#lib/server/media/resolve.js';
 import {
+	BATCH_HYDRATE_MAX,
 	LIBRARY_BATCH_MAX,
 	type LibraryBatchFailureCode,
 	type LibraryBatchResult
@@ -25,7 +31,7 @@ import type { RequestHandler } from './$types';
 /** A batch item is a title plus the same command the single-title PATCH takes. */
 const batchItemSchema = libraryCommandSchema.extend({
 	type: z.enum(['movie', 'show']),
-	id: z.string().min(1)
+	id: z.string().min(1).max(64)
 });
 
 type BatchItem = z.infer<typeof batchItemSchema>;
@@ -55,12 +61,21 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 			detail: 'A valid bearer token is required.',
 			headers: { 'www-authenticate': 'Bearer' }
 		});
+	if (!(await withinRateLimit(env, 'APP_RATE_LIMITER', actorRateLimitKey(identity.userId)))) {
+		return tooManyRequests(60, 'Too many API requests. Try again shortly.');
+	}
 
 	const raw: unknown = await request.json().catch(() => undefined);
 	if (raw === undefined)
 		return problem(400, 'Malformed request body', { detail: 'Body must be valid JSON.' });
 	const parsed = libraryBatchSchema.safeParse(raw);
 	if (!parsed.success) return zodProblem(parsed.error);
+
+	const budget = syncEventBudget(identity.userId, parsed.data.items.length);
+	if (budget.limited) {
+		return tooManyRequests(budget.retryAfterSec, 'Too many library updates. Retry shortly.');
+	}
+	let hydrated = 0;
 
 	const result: LibraryBatchResult = { applied: 0, unchanged: 0, failed: [] };
 	const fail = (id: string, code: LibraryBatchFailureCode, reason: string): void => {
@@ -72,7 +87,12 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 	for (const { type, id, ...command } of parsed.data.items) {
 		let target: TargetMediaResult;
 		try {
-			target = await resolveTargetMediaId(locals.db, env.TMDB_API_KEY, { type, id });
+			target = await resolveTargetMediaId(
+				locals.db,
+				env.TMDB_API_KEY,
+				{ type, id },
+				{ canHydrate: () => hydrated++ < BATCH_HYDRATE_MAX }
+			);
 		} catch (err) {
 			if (!(err instanceof TmdbError)) throw err;
 			fail(id, 'upstream_unavailable', 'The media provider failed for this id. Retry it later.');
@@ -80,7 +100,13 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 		}
 
 		if ('unavailable' in target) {
-			fail(id, 'upstream_unavailable', 'The media provider is not configured on this server.');
+			fail(
+				id,
+				'upstream_unavailable',
+				env.TMDB_API_KEY
+					? 'Batch hydration limit reached for this request. Retry remaining uncached titles.'
+					: 'The media provider is not configured on this server.'
+			);
 			continue;
 		}
 		if ('unresolved' in target) {
@@ -118,6 +144,9 @@ export const GET: RequestHandler = async ({ request, locals, url }) => {
 			detail: 'A valid bearer token is required.',
 			headers: { 'www-authenticate': 'Bearer' }
 		});
+	if (!(await withinRateLimit(env, 'APP_RATE_LIMITER', actorRateLimitKey(identity.userId)))) {
+		return tooManyRequests(60, 'Too many API requests. Try again shortly.');
+	}
 
 	const rawLimit = url.searchParams.get('limit');
 	const limit = rawLimit === null ? undefined : Number(rawLimit);

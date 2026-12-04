@@ -50,7 +50,13 @@ export async function enqueueImdbAliasCandidates(
 		.select({ id: media.id, provider: media.provider, externalId: media.externalId })
 		.from(media)
 		.leftJoin(tracked, eq(tracked.mediaId, media.id))
-		.where(and(isNull(media.imdbCheckedAt), inArray(media.provider, [...HYDRATABLE_PROVIDERS])))
+		.where(
+			and(
+				isNull(media.imdbCheckedAt),
+				isNull(media.unavailableAt),
+				inArray(media.provider, [...HYDRATABLE_PROVIDERS])
+			)
+		)
 		.orderBy(sql`${tracked.mediaId} is null`, asc(media.refreshedAt))
 		.limit(max + 1);
 

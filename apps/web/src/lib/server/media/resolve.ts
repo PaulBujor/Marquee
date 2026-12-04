@@ -2,7 +2,7 @@
  * The one path from an external id to a media id we can act on: an alias if one is stored, otherwise a
  * hydrate that stores it. A miss is never filled in by deriving an id — that id names nobody.
  */
-import { resolveMediaId } from './external-ids';
+import { resolveMediaId, resolveMediaIdWithType } from './external-ids';
 import { parseTmdbExternalId, refreshMedia } from './hydrate';
 import type { createDb } from '#lib/server/db/index.js';
 import { createTmdbClient, type TmdbClient } from '#lib/server/tmdb/index.js';
@@ -18,6 +18,13 @@ type TmdbResolver = Pick<TmdbClient, 'findByExternalId' | 'getDetails' | 'getSea
 export type ResolveMediaResult = { mediaId: string } | { unresolved: true };
 
 const UNRESOLVED: ResolveMediaResult = { unresolved: true };
+const EXTERNAL_ID_MAX = 64;
+const IMDB_ID_RE = /^tt\d{5,12}$/;
+
+export interface ResolveHydrateOptions {
+	/** Called only on a D1 cache miss before calling TMDB; returning false aborts hydration cleanly. */
+	canHydrate?: () => boolean;
+}
 
 /**
  * `externalId` is either an IMDb id (`tt…`, looked up in TMDB) or our own `<type>/<id>` form; `type` is
@@ -26,20 +33,25 @@ const UNRESOLVED: ResolveMediaResult = { unresolved: true };
 export async function resolveMediaIdOrHydrate(
 	db: Db,
 	tmdb: TmdbResolver,
-	{ type, externalId }: { type: 'movie' | 'show'; externalId: string }
-): Promise<ResolveMediaResult> {
-	if (!externalId) return UNRESOLVED;
+	{ type, externalId }: { type: 'movie' | 'show'; externalId: string },
+	opts?: ResolveHydrateOptions
+): Promise<ResolveMediaResult | { capped: true }> {
+	if (!externalId || externalId.length > EXTERNAL_ID_MAX) return UNRESOLVED;
 
 	const parsed = parseTmdbExternalId(externalId);
 	if (parsed) {
 		if (parsed.type !== type) return UNRESOLVED;
 		const stored = await resolveMediaId(db, 'tmdb', externalId);
-		return stored ? { mediaId: stored } : hydrate(db, tmdb, externalId);
+		if (stored) return { mediaId: stored };
+		if (opts?.canHydrate && !opts.canHydrate()) return { capped: true };
+		return hydrate(db, tmdb, externalId);
 	}
 
-	const alias = await resolveMediaId(db, 'imdb', externalId);
-	if (alias) return { mediaId: alias };
+	if (!IMDB_ID_RE.test(externalId)) return UNRESOLVED;
+	const alias = await resolveMediaIdWithType(db, 'imdb', externalId);
+	if (alias) return alias.type === type ? { mediaId: alias.mediaId } : UNRESOLVED;
 
+	if (opts?.canHydrate && !opts.canHydrate()) return { capped: true };
 	const found = await tmdb.findByExternalId(externalId);
 	const ids = type === 'movie' ? found.movieIds : found.showIds;
 	const otherType = type === 'movie' ? found.showIds : found.movieIds;
@@ -72,13 +84,20 @@ export type TargetMediaResult = ResolveMediaResult | { unavailable: true };
 export async function resolveTargetMediaId(
 	db: Db,
 	apiKey: string | undefined,
-	{ type, id }: { type: 'movie' | 'show'; id: string }
+	{ type, id }: { type: 'movie' | 'show'; id: string },
+	opts?: ResolveHydrateOptions
 ): Promise<TargetMediaResult> {
 	if (MEDIA_ID.test(id)) return { mediaId: id };
 	if (!apiKey) return { unavailable: true };
-	return resolveMediaIdOrHydrate(db, createTmdbClient(apiKey), {
-		type,
-		// A bare TMDB id is the numeric half of the `movie/603` form the resolver speaks.
-		externalId: /^\d+$/.test(id) ? `${type}/${id}` : id
-	});
+	const res = await resolveMediaIdOrHydrate(
+		db,
+		createTmdbClient(apiKey),
+		{
+			type,
+			// A bare TMDB id is the numeric half of the `movie/603` form the resolver speaks.
+			externalId: /^\d+$/.test(id) ? `${type}/${id}` : id
+		},
+		opts
+	);
+	return 'capped' in res ? { unavailable: true } : res;
 }

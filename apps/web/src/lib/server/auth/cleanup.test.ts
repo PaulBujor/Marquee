@@ -6,6 +6,7 @@ import {
 	emailChangeTokens,
 	events,
 	loginTokens,
+	notificationLog,
 	passkeyChallenges,
 	sessions,
 	users
@@ -131,6 +132,23 @@ describe('purgeExpiredAuth', () => {
 
 		expect(await purgeExpiredAuth(db, NOW)).toMatchObject({ emailChangeTokens: 1 });
 		expect((await db.select().from(emailChangeTokens)).map((r) => r.id)).toEqual(['ec-recent']);
+	});
+
+	it('purges aged release notification_log rows while preserving synced and waitlist watermarks', async () => {
+		const user = await seedUser('notif@x.com');
+		const aged = new Date(NOW - 45 * DAY);
+		await db.insert(notificationLog).values([
+			{ id: 'rel:user:ep-1', userId: user.id, sentAt: aged },
+			{ id: `synced::${user.id}::000000000005`, userId: user.id, sentAt: aged },
+			{ id: `waitlist:${user.id}:pending-1`, userId: user.id, sentAt: aged }
+		]);
+
+		expect(await purgeExpiredAuth(db, NOW)).toMatchObject({ notifications: 1 });
+		const remaining = (await db.select().from(notificationLog)).map((r) => r.id).sort();
+		expect(remaining).toEqual([
+			`synced::${user.id}::000000000005`,
+			`waitlist:${user.id}:pending-1`
+		]);
 	});
 });
 

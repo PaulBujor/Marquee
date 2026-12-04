@@ -11,7 +11,12 @@ type Db = ReturnType<typeof createTestDb>;
 async function seedMedia(
 	db: Db,
 	externalId: string,
-	over: { provider?: 'tmdb' | 'local'; refreshedAt?: number; imdbCheckedAt?: number | null } = {}
+	over: {
+		provider?: 'tmdb' | 'local';
+		refreshedAt?: number;
+		imdbCheckedAt?: number | null;
+		unavailableAt?: Date | null;
+	} = {}
 ) {
 	const provider = over.provider ?? 'tmdb';
 	const id = provider === 'tmdb' ? seedMediaId('tmdb', externalId) : `local-${externalId}`;
@@ -24,7 +29,8 @@ async function seedMedia(
 		title: externalId,
 		version: 1,
 		refreshedAt: over.refreshedAt ?? 0,
-		imdbCheckedAt: over.imdbCheckedAt ?? null
+		imdbCheckedAt: over.imdbCheckedAt ?? null,
+		unavailableAt: over.unavailableAt ?? null
 	});
 	return id;
 }
@@ -64,6 +70,17 @@ describe('enqueueImdbAliasCandidates', () => {
 
 		expect(result).toEqual({ scanned: 3, queued: 2, capped: true });
 		expect(queue.items.map((m) => m.externalId)).toEqual(['movie/3', 'movie/4']);
+	});
+
+	it('skips titles flagged as unavailable', async () => {
+		const db = createTestDb();
+		await seedMedia(db, 'movie/9', { unavailableAt: new Date(1000) });
+		const queue = createMemoryQueue<ImdbAliasMessage>();
+
+		const result = await enqueueImdbAliasCandidates(db, queue);
+
+		expect(result).toEqual({ scanned: 0, queued: 0, capped: false });
+		expect(queue.items).toEqual([]);
 	});
 
 	it('asks tracked titles before untracked ones, then oldest pull first', async () => {

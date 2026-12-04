@@ -444,4 +444,44 @@ describe('resolveMediaSync', () => {
 		expect(res.media).toHaveLength(N);
 		expect(new Set(res.media.map((m) => m.id)).size).toBe(N);
 	});
+
+	it('resolves multiple refs through stored aliases in batched lookup without calling TMDB', async () => {
+		const db = createTestDb();
+		await db.insert(users).values({ id: USER, email: 'u1@test.dev', status: 'enabled' });
+		const idA = '55555555-5555-4555-8555-555555555555';
+		const idB = '66666666-6666-4666-8666-666666666666';
+		for (const [idx, [id, ext]] of [
+			[idA, 'movie/701'],
+			[idB, 'movie/702']
+		].entries()) {
+			await db.insert(media).values({
+				id,
+				provider: 'tmdb',
+				externalId: ext,
+				type: 'movie',
+				title: `aliased-${idx}`,
+				version: 1,
+				refreshedAt: T0
+			});
+			await writeExternalId(db, id, 'tmdb', ext);
+			await addTracking(db, idx + 1, id);
+		}
+
+		const { client, calls } = stub();
+		const res = await resolveMediaSync(
+			db,
+			client,
+			USER,
+			{
+				refs: [
+					{ provider: 'tmdb', externalId: 'movie/701' },
+					{ provider: 'tmdb', externalId: 'movie/702' }
+				],
+				have: []
+			},
+			T0
+		);
+		expect(calls()).toBe(0);
+		expect(res.media.map((m) => m.id).sort()).toEqual([idA, idB]);
+	});
 });

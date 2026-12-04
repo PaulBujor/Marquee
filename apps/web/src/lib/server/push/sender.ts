@@ -15,18 +15,17 @@ export class PushForgeSender implements PushSender {
 	) {}
 
 	async send(target: PushTarget, payload: PushPayload): Promise<PushResult> {
-		const { endpoint, headers, body } = await buildPushHTTPRequest({
-			privateJWK: this.privateJWK,
-			subscription: target,
-			// A fixed-shape interface can't satisfy the library's `Jsonifiable` index signature — cast at the boundary.
-			message: {
-				payload: payload as unknown as PushMessage['payload'],
-				adminContact: this.adminContact
-			}
-		});
-
 		let res: Response;
 		try {
+			const { endpoint, headers, body } = await buildPushHTTPRequest({
+				privateJWK: this.privateJWK,
+				subscription: target,
+				// A fixed-shape interface can't satisfy the library's `Jsonifiable` index signature — cast at the boundary.
+				message: {
+					payload: payload as unknown as PushMessage['payload'],
+					adminContact: this.adminContact
+				}
+			});
 			res = await fetchWithTimeout(endpoint, {
 				method: 'POST',
 				headers,

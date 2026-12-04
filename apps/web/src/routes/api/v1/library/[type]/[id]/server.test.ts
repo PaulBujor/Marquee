@@ -2,7 +2,16 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestApi, installTmdbFetch, type TestApi, type TmdbStub } from '#lib/testing/http.js';
 import { setTestBindings } from '#lib/server/test/cloudflare-workers.js';
 import { eq } from 'drizzle-orm';
-import { apiTokens, episodeWatches, events, media, tracking } from '#lib/server/db/schema.js';
+import {
+	apiTokens,
+	episodeWatches,
+	events,
+	media,
+	tracking,
+	users
+} from '#lib/server/db/schema.js';
+import { createApiToken } from '#lib/server/api/auth.js';
+import { syncEventBudget } from '#lib/server/http/rate-limit.js';
 import { seedMediaId, trackingKey } from '#lib/sync/events.js';
 import type { LibraryEntry, LibraryPage } from '#lib/server/library/read.js';
 import { PATCH } from './+server';
@@ -268,5 +277,32 @@ describe('PATCH /api/v1/library/{type}/{id} event origin', () => {
 
 		const [row] = await api.db.select().from(events);
 		expect(row).toMatchObject({ origin: 'api', apiTokenId: null });
+	});
+
+	it('400s when id exceeds 64 characters', async () => {
+		const res = await patch({ id: 'x'.repeat(65), body: { status: 'watching' } });
+		expect(res.status).toBe(400);
+	});
+
+	it('429s when APP_RATE_LIMITER rejects the caller', async () => {
+		setTestBindings({
+			TMDB_API_KEY: 'test-key',
+			APP_RATE_LIMITER: { limit: async () => ({ success: false }) } as never
+		});
+		const res = await patch({ body: { status: 'watching' } });
+		expect(res.status).toBe(429);
+		expect(res.headers.get('retry-after')).toBe('60');
+	});
+
+	it('429s when syncEventBudget is exhausted for the caller', async () => {
+		await seedMedia(MOVIE);
+		const budgetUserId = 'user-budget-patch';
+		await api.db.insert(users).values({ id: budgetUserId, email: 'bp@x.com', status: 'enabled' });
+		const { token } = await createApiToken(api.db, budgetUserId, 'budget');
+		syncEventBudget(budgetUserId, 2_000);
+
+		const res = await patch({ token, body: { status: 'watching' } });
+		expect(res.status).toBe(429);
+		expect(Number(res.headers.get('retry-after'))).toBeGreaterThanOrEqual(1);
 	});
 });

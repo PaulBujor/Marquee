@@ -1,7 +1,12 @@
 import { json } from '@sveltejs/kit';
 import { env } from '#lib/server/bindings.js';
 import { authenticateApiToken } from '#lib/server/api/auth.js';
-import { problem, zodProblem } from '#lib/server/http/problem.js';
+import { problem, tooManyRequests, zodProblem } from '#lib/server/http/problem.js';
+import {
+	actorRateLimitKey,
+	syncEventBudget,
+	withinRateLimit
+} from '#lib/server/http/rate-limit.js';
 import {
 	applyLibraryCommand,
 	libraryCommandSchema,
@@ -25,10 +30,15 @@ export const PATCH: RequestHandler = async ({ request, locals, params }) => {
 			detail: 'A valid bearer token is required.',
 			headers: { 'www-authenticate': 'Bearer' }
 		});
+	if (!(await withinRateLimit(env, 'APP_RATE_LIMITER', actorRateLimitKey(identity.userId)))) {
+		return tooManyRequests(60, 'Too many API requests. Try again shortly.');
+	}
 
 	const type = params.type;
 	if (type !== 'movie' && type !== 'show')
 		return problem(400, 'Invalid type', { detail: "type must be 'movie' or 'show'." });
+	if (!params.id || params.id.length > 64)
+		return problem(400, 'Invalid id', { detail: 'id must be 1 to 64 characters.' });
 
 	const raw: unknown = await request.json().catch(() => undefined);
 	if (raw === undefined)
@@ -38,6 +48,11 @@ export const PATCH: RequestHandler = async ({ request, locals, params }) => {
 	// An empty command is a caller bug, not a change to accept and silently ignore.
 	if (Object.keys(parsed.data).length === 0)
 		return problem(400, 'Empty command', { detail: 'Name at least one field to change.' });
+
+	const budget = syncEventBudget(identity.userId, 1);
+	if (budget.limited) {
+		return tooManyRequests(budget.retryAfterSec, 'Too many library updates. Retry shortly.');
+	}
 
 	let resolved: TargetMediaResult;
 	try {

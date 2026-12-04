@@ -33,6 +33,18 @@ export const POST: RequestHandler = async ({ request, locals }) => {
 	const parsed = pushSubscribeSchema.safeParse(raw);
 	if (!parsed.success) return zodProblem(parsed.error);
 
-	await upsertSubscription(locals.db, locals.user.id, parsed.data);
+	const saved = await upsertSubscription(locals.db, locals.user.id, parsed.data);
+	if (!saved.ok) {
+		return problem(
+			409,
+			saved.reason === 'limit' ? 'Subscription limit reached' : 'Subscription conflict',
+			{
+				detail:
+					saved.reason === 'limit'
+						? 'Maximum number of push subscriptions reached for this account.'
+						: 'This push subscription endpoint is already registered to another account.'
+			}
+		);
+	}
 	return json({ ok: true }, { status: 201 });
 };

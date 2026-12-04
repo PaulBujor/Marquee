@@ -6,7 +6,7 @@
  * Every write goes through `applyEvents`, so `tracking` and `episode_watches` stay derivable from
  * the log; nothing here writes those tables.
  */
-import { and, eq, lte } from 'drizzle-orm';
+import { and, asc, eq, lte } from 'drizzle-orm';
 import { z } from 'zod';
 import type { createDb } from '#lib/server/db/index.js';
 import { episodeWatches, episodes, media, tracking } from '#lib/server/db/schema.js';
@@ -64,7 +64,23 @@ export const libraryCommandSchema = z
 		 */
 		allEpisodes: z.object({ watched: z.boolean() }).strict().optional()
 	})
-	.strict();
+	.strict()
+	.superRefine((cmd, ctx) => {
+		if (
+			cmd.removed === true &&
+			(cmd.status !== undefined ||
+				cmd.favorite === true ||
+				cmd.rating !== undefined ||
+				cmd.season?.watched === true ||
+				cmd.allEpisodes?.watched === true ||
+				cmd.episodes?.some((e) => e.watched) === true)
+		) {
+			ctx.addIssue({
+				code: 'custom',
+				message: 'Cannot combine removed: true with active library changes'
+			});
+		}
+	});
 
 export type EpisodeDelta = z.infer<typeof episodeDeltaSchema>;
 export type LibraryCommand = z.infer<typeof libraryCommandSchema>;
@@ -149,7 +165,9 @@ export async function applyLibraryCommand(
 							eq(episodes.seasonNumber, season),
 							lte(episodes.airDate, todayIso())
 						)
-					);
+					)
+					.orderBy(asc(episodes.episodeNumber))
+					.limit(COMMAND_EPISODES_MAX);
 				for (const e of aired)
 					desired.set(coordKey({ season: e.seasonNumber, episode: e.episodeNumber }), {
 						season: e.seasonNumber,
@@ -173,6 +191,7 @@ export async function applyLibraryCommand(
 					.select({ seasonNumber: episodes.seasonNumber, episodeNumber: episodes.episodeNumber })
 					.from(episodes)
 					.where(and(eq(episodes.mediaId, mediaId), lte(episodes.airDate, todayIso())))
+					.orderBy(asc(episodes.seasonNumber), asc(episodes.episodeNumber))
 					.limit(COMMAND_EPISODES_MAX);
 				for (const e of aired)
 					desired.set(coordKey({ season: e.seasonNumber, episode: e.episodeNumber }), {

@@ -1,4 +1,4 @@
-import { isNotNull, lt, or } from 'drizzle-orm';
+import { and, isNotNull, lt, notLike, or } from 'drizzle-orm';
 import type { createDb } from '#lib/server/db/index.js';
 import {
 	apiTokens,
@@ -57,7 +57,13 @@ export async function purgeExpiredAuth(db: Db, now: number = Date.now()): Promis
 				.returning({ id: passkeyChallenges.id }),
 			db
 				.delete(notificationLog)
-				.where(lt(notificationLog.sentAt, notificationCutoff))
+				.where(
+					and(
+						lt(notificationLog.sentAt, notificationCutoff),
+						notLike(notificationLog.id, 'synced::%'),
+						notLike(notificationLog.id, 'waitlist:%')
+					)
+				)
 				.returning({ id: notificationLog.id }),
 			// Null comparisons are unknown in SQL, so a live token (both stamps null) never matches.
 			db
