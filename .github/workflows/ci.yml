@@ -6,9 +6,77 @@ on:
   pull_request:
     branches: [main]
 
-# One job per workspace package so neither can block the other's release.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Gate each workspace package by changed paths so untouched packages skip fast while
+# still reporting their required status checks to GitHub branch protection.
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      web: ${{ steps.filter.outputs.web }}
+      stremio-bridge: ${{ steps.filter.outputs.stremio-bridge }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          web=false
+          bridge=false
+          ZERO_SHA="0000000000000000000000000000000000000000"
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if [[ -n "$BASE_SHA" && -n "$HEAD_SHA" ]] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null && git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+              CHANGED=$(git diff --name-only "$BASE_SHA"..."$HEAD_SHA")
+            else
+              web=true
+              bridge=true
+              CHANGED=""
+            fi
+          elif [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" == "$ZERO_SHA" ]] || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            web=true
+            bridge=true
+            CHANGED=""
+          else
+            CHANGED=$(git diff --name-only "$BEFORE_SHA" "$PUSH_SHA")
+          fi
+
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            case "$file" in
+              apps/web/*)
+                web=true
+                ;;
+              apps/stremio-bridge/*)
+                bridge=true
+                ;;
+              package.json|pnpm-lock.yaml|pnpm-workspace.yaml|.github/workflows/ci.yml|.npmrc|.gitignore|.prettierignore|.prettierrc*)
+                web=true
+                bridge=true
+                ;;
+            esac
+          done <<< "$CHANGED"
+
+          echo "Detected changes: web=$web, stremio-bridge=$bridge"
+          {
+            echo "web=$web"
+            echo "stremio-bridge=$bridge"
+          } >> "$GITHUB_OUTPUT"
+
   web:
+    needs: changes
+    if: ${{ needs.changes.outputs.web == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -39,6 +107,8 @@ jobs:
   # The bridge deploys on its own, so it gates on its own job: a required check
   # on `main`, so a broken bridge blocks the bridge and nothing else.
   stremio-bridge:
+    needs: changes
+    if: ${{ needs.changes.outputs.stremio-bridge == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
