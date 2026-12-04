@@ -123,4 +123,50 @@ describe('parseExport', () => {
 
 		expect(result.ok).toBe(true);
 	});
+
+	it('rejects malformed custom titles, out-of-range years, duplicate seasons, excess episodes, and duplicate credits', () => {
+		const baseCustom = {
+			mediaId: '9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d',
+			provider: 'local' as const,
+			externalId: null,
+			source: 'custom' as const,
+			type: 'show' as const,
+			title: 'Valid Custom',
+			year: 2020,
+			status: 'watching' as const,
+			favorite: false,
+			rating: null,
+			addedAt: '2026-03-11T09:04:00.000Z',
+			statusChangedAt: '2026-03-11T09:04:00.000Z',
+			watchedEpisodes: []
+		};
+		for (const badCustom of [
+			{ ...baseCustom, title: '   ' },
+			{ ...baseCustom, year: 1800 },
+			{
+				...baseCustom,
+				seasons: [
+					{ seasonNumber: 1, episodeCount: 1 },
+					{ seasonNumber: 1, episodeCount: 2 }
+				]
+			},
+			{
+				...baseCustom,
+				seasons: Array.from({ length: 11 }, (_, i) => ({
+					seasonNumber: i + 1,
+					episodeCount: 200
+				}))
+			},
+			{
+				...baseCustom,
+				credits: [
+					{ role: 'cast' as const, name: 'Ada', character: null },
+					{ role: 'cast' as const, name: ' ada ', character: null }
+				]
+			}
+		]) {
+			const res = parseExport(JSON.stringify(doc({ titles: [badCustom] })));
+			expect(res).toEqual({ ok: false, reason: 'invalid' });
+		}
+	});
 });

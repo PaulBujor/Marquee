@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { openDb, setActiveUser } from './db';
-import { getMediaImages, pruneMediaImages } from './images';
+import { getMediaImages, pruneMediaImages, putMediaImages } from './images';
 
 setActiveUser('images-test');
 
@@ -70,5 +70,32 @@ describe('pruneMediaImages', () => {
 		await putRaw('a', 1);
 		await putRaw('b', 2);
 		expect(await pruneMediaImages(new Set(['a', 'b']))).toBe(0);
+	});
+
+	it('completes cleanly when usage() resolves across an async tick', async () => {
+		await putRaw('old', 10);
+		await putRaw('new', 20);
+		const deleted = await pruneMediaImages(
+			new Set(['old', 'new']),
+			1,
+			() => new Promise((resolve) => setTimeout(() => resolve(0.95), 5))
+		);
+		expect(deleted).toBe(1);
+		expect(await getMediaImages('old')).toBeUndefined();
+		expect(await getMediaImages('new')).toBeDefined();
+	});
+
+	it('putMediaImages merges poster and backdrop atomically while preserving path stamps', async () => {
+		const poster = new Blob([new Uint8Array([1])]);
+		const backdrop = new Blob([new Uint8Array([2])]);
+		await Promise.all([
+			putMediaImages('atomic-1', { poster, posterPath: '/p.jpg' }),
+			putMediaImages('atomic-1', { backdrop, backdropPath: '/b.jpg' })
+		]);
+		const row = await getMediaImages('atomic-1');
+		expect(row?.poster?.size).toBe(1);
+		expect(row?.backdrop?.size).toBe(1);
+		expect(row?.posterPath).toBe('/p.jpg');
+		expect(row?.backdropPath).toBe('/b.jpg');
 	});
 });

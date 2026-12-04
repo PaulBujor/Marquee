@@ -18,7 +18,7 @@
 	import { tabs } from '#lib/state/tabs.svelte.js';
 	import { getReferencedMediaIds, setActiveUser } from '#lib/client/idb/index.js';
 	import { library } from '#lib/tracking/library.svelte.js';
-	import { flushPendingLogout } from '#lib/client/logout.js';
+	import { clearAccountClientState, flushPendingLogout } from '#lib/client/logout.js';
 	import { pruneMediaImages } from '#lib/client/idb/images.js';
 	import { pruneStaleMedia } from '#lib/client/idb/media.js';
 	import { requestPersistentStorage } from '#lib/client/storage.js';
@@ -62,7 +62,8 @@
 		const initialUser = untrack(() => data.user);
 		if (initialUser) {
 			setActiveUser(initialUser.id);
-			void initOfflineStorage(); // once per boot: request persistence + prune the image cache
+			// Once per boot: request persistence + prune the image cache.
+			void initOfflineStorage().catch((err) => console.warn('initOfflineStorage failed', err));
 		}
 		// A stale queued logout must not sign out a newer session, hence the current user id.
 		void flushPendingLogout(untrack(() => data.user?.id ?? null));
@@ -100,7 +101,7 @@
 		const uid = data.user?.id ?? null;
 		if (uid !== cachedForUser) {
 			session.reset();
-			navigator.serviceWorker?.controller?.postMessage({ type: 'CLEAR_PAGES' });
+			clearAccountClientState({ disablePush: cachedForUser !== null });
 			library.reset();
 			tabs.reset();
 

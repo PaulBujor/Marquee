@@ -3,6 +3,7 @@
 	import * as Card from '#lib/components/ui/card/index.js';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import { wipeLocalData } from '#lib/client/idb/index.js';
+	import { runMediaSync } from '#lib/client/sync/media-sync.js';
 	import { runSync } from '#lib/client/sync/sync.js';
 	import { sync } from '#lib/client/sync/engine.svelte.js';
 	import { estimateStorage } from '#lib/client/storage.js';
@@ -43,14 +44,19 @@
 	async function clearLocalData() {
 		busy = true;
 		errored = false;
+		let stopped = false;
 		try {
-			// Flush first so a wipe can't drop unsynced edits; offline there is nothing to push, so proceed.
-			await runSync().catch((err) => console.warn('clear local data: pre-wipe flush failed', err));
+			if (online) {
+				await runSync();
+				await runMediaSync({ fullCheck: false });
+			}
 			sync.stop();
+			stopped = true;
 			await wipeLocalData();
 			location.reload(); // re-init on a fresh store → re-pull everything from the server
 		} catch (err) {
 			console.error('clear local data: wipe failed', err);
+			if (stopped) sync.start();
 			errored = true;
 			busy = false; // leave the dialog open so the user can retry
 		}

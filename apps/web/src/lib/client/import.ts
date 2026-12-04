@@ -13,8 +13,12 @@ import { planImport, type ImportPlan } from '#lib/portability/plan.js';
 
 export type { ParseFailure };
 
+export const IMPORT_MAX_BYTES = 10 * 1024 * 1024;
+
 export function parseFailureMessage(reason: ParseFailure): string {
 	switch (reason) {
+		case 'too_large':
+			return 'That export file is too large (maximum 10 MB).';
 		case 'not_json':
 			return "That file isn't valid JSON — it may be incomplete or corrupted.";
 		case 'wrong_format':
@@ -30,6 +34,9 @@ export type ReadResult = { ok: true; plan: ImportPlan } | { ok: false; reason: P
 
 /** Dry-run: parse a file and return what an import would do, without writing anything. */
 export async function readImportFile(file: File): Promise<ReadResult> {
+	if (file.size > IMPORT_MAX_BYTES) {
+		return { ok: false, reason: 'too_large' };
+	}
 	const parsed = parseExport(await file.text());
 	if (!parsed.ok) {
 		// Something claiming to be our export failing our schema means the two have drifted; a wrong

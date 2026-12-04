@@ -11,6 +11,7 @@ import {
 import { isAuthFailure, SessionExpiredError } from '#lib/client/session.js';
 import { reportClientError } from '#lib/client/report-error.js';
 import { fetchWithTimeout } from '#lib/resilience.js';
+import { parseRetryAfter, SyncError } from './sync';
 import {
 	customMediaPushSchema,
 	MEDIA_SYNC_CUSTOM_MAX,
@@ -97,13 +98,16 @@ export async function runMediaSync(
 		);
 		if (!res.ok) {
 			if (isAuthFailure(res.status)) throw new SessionExpiredError('media-sync');
-			throw new Error(`media sync failed: HTTP ${res.status}`);
+			throw new SyncError(res.status, parseRetryAfter(res.headers.get('retry-after')));
 		}
 
 		const data = (await res.json()) as MediaSyncResponse;
 		// Clear backup markers before applying: `putMedia` refuses to overwrite a row still marked pending.
 		const storedCustom = data.storedCustom ?? [];
-		if (storedCustom.length > 0) await clearPendingPush(storedCustom);
+		if (storedCustom.length > 0) {
+			const sentEditedAt = new Map(sentCustom.map((c) => [c.id, c.editedAt]));
+			await clearPendingPush(storedCustom.map((id) => ({ id, editedAt: sentEditedAt.get(id) })));
+		}
 		pushed += sentCustom.length > 0 ? storedCustom.length : 0;
 
 		for (const record of data.media) await putMedia(record);

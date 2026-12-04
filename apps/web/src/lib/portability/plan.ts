@@ -33,6 +33,7 @@ export interface ImportPlan {
 
 /** Matches `crypto.randomUUID()` output — the only ids we'd trust from a file as an entity id. */
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 /**
  * The upper bound the event schema enforces on `clientCreatedAt` (Jan 1 2100), so a bogus clock
@@ -44,10 +45,13 @@ const MAX_CLOCK = 4102444800000;
 /**
  * Our media id for an entry. Provider-backed titles re-derive it from `(provider, externalId)` —
  * the file's `mediaId` is untrusted and may be stale or hand-edited, and the derivation is
- * deterministic, so recomputing always beats copying. An entry with no provider identity (a custom
- * entry, or one exported before its media synced) falls back to the exported id, which is all it has.
+ * deterministic, so recomputing always beats copying. Custom entries require a UUIDv4 (reminted if
+ * malformed or derived so `customMediaPushSchema` accepts them on sync); other fallback entries use UUID.
  */
 function resolveMediaId(entry: ExportedTitle): string | null {
+	if (entry.source === 'custom') {
+		return UUID_V4.test(entry.mediaId) ? entry.mediaId : crypto.randomUUID();
+	}
 	if (isHydratableProvider(entry.provider) && entry.externalId) {
 		return seedMediaId(entry.provider, entry.externalId);
 	}

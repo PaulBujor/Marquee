@@ -2,8 +2,11 @@
 import { goto, refreshAll } from '$app/navigation';
 import { resolve } from '$app/paths';
 import { setActiveUser } from '#lib/client/idb/index.js';
-import { library } from '#lib/tracking/library.svelte.js';
+import { errorLog } from '#lib/client/errors.svelte.js';
 import { sync } from '#lib/client/sync/engine.svelte.js';
+import { syncLog } from '#lib/client/sync/log.svelte.js';
+import { notifications } from '#lib/state/notifications.svelte.js';
+import { library } from '#lib/tracking/library.svelte.js';
 
 // Holds the user id (not a boolean) so a deferred flush never signs out a newer session.
 const PENDING_LOGOUT = 'marquee:pending-logout';
@@ -24,12 +27,23 @@ export function clearPendingLogout(): void {
 	}
 }
 
+export function clearAccountClientState(opts: { disablePush?: boolean } = {}): void {
+	syncLog.clear();
+	errorLog.clear();
+	// Drop the cached authed shells so a back/reload can't show the previous session offline.
+	if (typeof navigator !== 'undefined') {
+		navigator.serviceWorker?.controller?.postMessage({ type: 'CLEAR_PAGES' });
+	}
+	if (opts.disablePush !== false) {
+		void notifications.disable().catch(() => {});
+	}
+}
+
 function teardownLocal(): void {
 	sync.stop();
 	setActiveUser(null);
 	library.reset();
-	// Drop the cached authed shells so a back/reload can't show the previous session offline.
-	navigator.serviceWorker?.controller?.postMessage({ type: 'CLEAR_PAGES' });
+	clearAccountClientState();
 }
 
 export async function signOutOffline(userId: string): Promise<void> {

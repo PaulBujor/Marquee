@@ -94,6 +94,8 @@ export interface MediaImages {
 	id: string;
 	poster: Blob | null;
 	backdrop: Blob | null;
+	posterPath?: string | null;
+	backdropPath?: string | null;
 	updatedAt: number;
 }
 
@@ -180,6 +182,23 @@ function ensureEventIndexes(store: IndexableStore): void {
 
 let dbPromise: Promise<MarqueeDatabase> | null = null;
 let activeUserId: string | null = null;
+let dbChannel: BroadcastChannel | null = null;
+
+function getDbChannel(): BroadcastChannel | null {
+	if (typeof BroadcastChannel === 'undefined') return null;
+	if (!dbChannel) {
+		dbChannel = new BroadcastChannel('marquee-db-lifecycle');
+		dbChannel.addEventListener('message', (event: MessageEvent) => {
+			const data = event.data as { type?: unknown; name?: unknown } | null;
+			if (data?.type !== 'CLOSE_DB' || typeof data.name !== 'string') return;
+			if (activeUserId && `${DB_NAME}-${activeUserId}` === data.name && dbPromise) {
+				void dbPromise.then((db) => db.close()).catch(() => {});
+				dbPromise = null;
+			}
+		});
+	}
+	return dbChannel;
+}
 
 /**
  * Per-user database (`marquee-<userId>`), so switching accounts opens a *different* database — the
@@ -188,6 +207,7 @@ let activeUserId: string | null = null;
 export function setActiveUser(userId: string | null): void {
 	if (userId === activeUserId) return;
 	activeUserId = userId;
+	if (userId) getDbChannel();
 	// Close the outgoing connection before dropping the handle: leaving it open pins this user's
 	// database, so a later wipe of it can be blocked (`deleteDatabase` fires `onblocked`) while the
 	// reset still reports success. Same treatment as the `blocking()` handler below.
@@ -204,12 +224,27 @@ export async function wipeLocalData(): Promise<void> {
 		db?.close();
 		dbPromise = null;
 	}
+	const channel = getDbChannel();
+	if (channel) {
+		channel.postMessage({ type: 'CLOSE_DB', name });
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
 	await new Promise<void>((resolve, reject) => {
+		let settled = false;
+		let blockedTimer: ReturnType<typeof setTimeout> | null = null;
+		const finish = (cb: () => void) => {
+			if (settled) return;
+			settled = true;
+			if (blockedTimer) clearTimeout(blockedTimer);
+			cb();
+		};
 		const req = indexedDB.deleteDatabase(name);
-		req.onsuccess = () => resolve();
-		req.onerror = () => reject(req.error);
-		// Another tab holds the DB open — the delete completes once it closes; don't hang the reset.
-		req.onblocked = () => resolve();
+		req.onsuccess = () => finish(resolve);
+		req.onerror = () => finish(() => reject(req.error));
+		// Give sibling tabs a brief window to close after BroadcastChannel notification before returning.
+		req.onblocked = () => {
+			blockedTimer = setTimeout(() => finish(resolve), 250);
+		};
 	});
 }
 

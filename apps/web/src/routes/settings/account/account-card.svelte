@@ -7,7 +7,7 @@
 	import * as InputOTP from '#lib/components/ui/input-otp/index.js';
 	import OfflineAction from '#lib/components/offline-action.svelte';
 	import { sync } from '#lib/client/sync/engine.svelte.js';
-	import { signOutOffline } from '#lib/client/logout.js';
+	import { clearAccountClientState, signOutOffline } from '#lib/client/logout.js';
 	import ReauthDialog from '#lib/components/reauth-dialog.svelte';
 	import LogOutIcon from '@lucide/svelte/icons/log-out';
 	import type { ActionData, PageData } from './$types';
@@ -83,7 +83,8 @@
 			return;
 		}
 		loggingOut = true;
-		return async ({ update }: { update: () => Promise<void> }) => {
+		return async ({ result, update }: { result: ActionResult; update: () => Promise<void> }) => {
+			if (result.type === 'redirect') clearAccountClientState();
 			await update();
 			loggingOut = false;
 		};

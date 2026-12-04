@@ -1,5 +1,5 @@
 import {
-	applyEventToIdb,
+	applyEventsToIdb,
 	getDeviceId,
 	getCursor,
 	getUnsynced,
@@ -7,6 +7,7 @@ import {
 	putPulledEvents,
 	setCursor
 } from '#lib/client/idb/index.js';
+import { reportClientError } from '#lib/client/report-error.js';
 import { assertAuthed } from '#lib/client/session.js';
 import { fetchWithTimeout } from '#lib/resilience.js';
 import { SYNC_MAX_PUSH, type SyncRequest, type SyncResponse } from '#lib/sync/protocol.js';
@@ -16,6 +17,9 @@ import { SYNC_MAX_PUSH, type SyncRequest, type SyncResponse } from '#lib/sync/pr
  * every later sync for the life of the tab.
  */
 const SYNC_TIMEOUT_MS = 30_000;
+
+/** Upper bound on drain loop pages per cycle so a looping server never hangs the engine. */
+export const MAX_SYNC_ITERATIONS = 50;
 
 export class SyncError extends Error {
 	/**
@@ -77,6 +81,7 @@ export async function runSync(
 	// At least one round trip always runs, to learn the cursor; then while the server has more to
 	// send or a full push page was drained.
 	let more: boolean;
+	let iterations = 0;
 	do {
 		const cursor = await getCursor();
 		const events = await getUnsynced(SYNC_MAX_PUSH);
@@ -99,8 +104,8 @@ export async function runSync(
 
 		const data = (await res.json()) as SyncResponse;
 		if (data.applied.length > 0) await markSynced(data.applied);
-		for (const event of data.events) await applyEventToIdb(event);
 		if (data.events.length > 0) {
+			await applyEventsToIdb(data.events);
 			// Also kept as log rows: the local history must hold other devices' events, not just ours.
 			await putPulledEvents(data.events);
 			await setCursor(data.cursor);
@@ -108,9 +113,16 @@ export async function runSync(
 
 		pushed += events.length;
 		pulled += data.events.length;
+		iterations += 1;
 
 		more = data.hasMore || events.length >= SYNC_MAX_PUSH;
-	} while (more);
+	} while (more && iterations < MAX_SYNC_ITERATIONS);
+
+	if (more) {
+		const message = `sync: iteration cap (${MAX_SYNC_ITERATIONS}) reached`;
+		console.warn(message);
+		reportClientError({ message, source: 'sync-truncated', at: Date.now() });
+	}
 
 	return { pushed, pulled };
 }
