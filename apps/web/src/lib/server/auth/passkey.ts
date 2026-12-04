@@ -13,6 +13,7 @@ import {
 import { isoBase64URL, isoUint8Array } from '@simplewebauthn/server/helpers';
 import { fail, type Cookies } from '@sveltejs/kit';
 import { problem } from '#lib/server/http/problem.js';
+import { normalizeClientIp } from '#lib/server/http/rate-limit.js';
 import type { createDb } from '#lib/server/db/index.js';
 import {
 	passkeyChallenges,
@@ -103,7 +104,7 @@ async function storeChallenge(
 		challenge,
 		userId: owner === 'anonymous' ? null : owner.userId,
 		rpId: meta.rpId,
-		requestIp: meta.ip ?? null,
+		requestIp: normalizeClientIp(meta.ip),
 		expiresAt: new Date(Date.now() + CHALLENGE_TTL_MS)
 	});
 	return id;
@@ -182,7 +183,8 @@ async function supersedeAndThrottle(
 	if (opts.previousChallengeId)
 		await db.delete(passkeyChallenges).where(ownedBy(owner, opts.previousChallengeId));
 	// Counting after the delete, so a browser replacing its own challenge is never pushed over.
-	const open = opts.ip ? await liveChallenges(db, opts.ip) : 0;
+	const ip = normalizeClientIp(opts.ip);
+	const open = ip ? await liveChallenges(db, ip) : 0;
 	return { throttled: open >= LIVE_CHALLENGES };
 }
 
@@ -301,7 +303,8 @@ export async function finishRegistration(opts: {
 				transports: transports.length ? transports : null,
 				name,
 				backedUp: credentialBackedUp
-			}
+			},
+			setWhere: eq(passkeys.userId, user.id)
 		});
 	return true;
 }

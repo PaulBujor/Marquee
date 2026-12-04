@@ -6,5 +6,8 @@ export const GET: RequestHandler = async ({ locals }) => {
 	if (!locals.user) error(401, 'Unauthorized');
 	if (!locals.db) error(503, 'Service unavailable');
 
-	return json({ passkeys: await listPasskeys(locals.db, locals.user.id) });
+	return json(
+		{ passkeys: await listPasskeys(locals.db, locals.user.id) },
+		{ headers: { 'cache-control': 'no-store' } }
+	);
 };

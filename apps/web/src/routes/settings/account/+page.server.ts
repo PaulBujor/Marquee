@@ -1,5 +1,6 @@
 import { env, waitUntil } from '#lib/server/bindings.js';
 import { fail, redirect } from '@sveltejs/kit';
+import { and, eq, sql } from 'drizzle-orm';
 import {
 	deleteAccount,
 	deleteSessionCookie,
@@ -9,6 +10,8 @@ import {
 	SESSION_COOKIE,
 	verifyEmailChange
 } from '#lib/server/auth/index.js';
+import { DELETE_REFUSALS } from '#lib/server/auth/deletion.js';
+import { users } from '#lib/server/db/schema.js';
 import { recentSignInFailure } from '#lib/server/auth/passkey.js';
 import { codeField } from '#lib/validation/index.js';
 import { createEmailSender } from '#lib/server/email/index.js';
@@ -86,6 +89,9 @@ export const actions: Actions = {
 		if (!locals.db) return fail(503, { message: SERVICE_UNAVAILABLE });
 		if (!locals.user) return fail(401, { message: SERVICE_UNAVAILABLE });
 
+		const denied = recentSignInFailure(locals);
+		if (denied) return denied;
+
 		const data = await request.formData();
 		const newEmail = String(data.get('newEmail') ?? '');
 		const code = String(data.get('code') ?? '').trim();
@@ -146,6 +152,16 @@ export const actions: Actions = {
 		const confirm = normalizeEmail(String(data.get('confirmEmail') ?? ''));
 		if (confirm !== locals.user.email) {
 			return fail(400, { deleteError: 'That email does not match this account.' });
+		}
+
+		if (locals.user.role === 'admin') {
+			const [row] = await locals.db
+				.select({ admins: sql<number>`count(*)` })
+				.from(users)
+				.where(and(eq(users.role, 'admin'), eq(users.status, 'enabled')));
+			if (Number(row?.admins ?? 0) <= 1) {
+				return fail(400, { deleteError: DELETE_REFUSALS['last-admin'] });
+			}
 		}
 
 		const email = locals.user.email;

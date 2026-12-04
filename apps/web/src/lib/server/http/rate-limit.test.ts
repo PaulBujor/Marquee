@@ -93,6 +93,13 @@ describe('syncEventBudget', () => {
 		expect(syncEventBudget('budget:g1', 2_000, T).limited).toBe(false);
 		expect(syncEventBudget('budget:g2', 2_000, T).limited).toBe(false);
 	});
+
+	it('returns a finite retryAfterSec even when a single push exceeds the window maximum', () => {
+		const result = syncEventBudget('budget:oversized', 5_000, T);
+		expect(result.limited).toBe(true);
+		expect(Number.isFinite(result.retryAfterSec)).toBe(true);
+		expect(result.retryAfterSec).toBe(60);
+	});
 });
 
 function request(opts: { ip?: string; cookie?: string } = {}) {
@@ -146,11 +153,16 @@ describe('withinRateLimit', () => {
 		expect(actorRateLimitKey(undefined)).toBeNull();
 	});
 
-	it('keys by the client IP, grouping IPv6 by its /64', async () => {
+	it('keys by the client IP, grouping IPv6 by its /64 across compressed forms', async () => {
 		expect(await rateLimitKey(request({ ip: '203.0.113.9' }))).toBe('ip:203.0.113.9');
 		expect(await rateLimitKey(request({ ip: '2001:db8:1:2:aaaa:bbbb:cccc:dddd' }))).toBe(
 			'ip:2001:db8:1:2::/64'
 		);
+		expect(await rateLimitKey(request({ ip: '2001:db8::1' }))).toBe('ip:2001:db8:0:0::/64');
+		expect(await rateLimitKey(request({ ip: '2001:0db8:0:0:ffff::99' }))).toBe(
+			'ip:2001:db8:0:0::/64'
+		);
+		expect(await rateLimitKey(request({ ip: '::ffff:198.51.100.7' }))).toBe('ip:198.51.100.7');
 		expect(await rateLimitKey(request())).toBeNull();
 	});
 

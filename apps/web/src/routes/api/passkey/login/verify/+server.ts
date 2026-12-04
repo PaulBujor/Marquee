@@ -40,5 +40,8 @@ export const POST: RequestHandler = async ({ locals, url, cookies, request }) =>
 
 	const { token, expiresAt } = await createSession(locals.db, result.user.id);
 	setSessionCookie(cookies, token, expiresAt, sessionCookieDomain(url.hostname, env));
-	return json({ redirectTo: safeRedirectPath(parsed.data.redirectTo) });
+	return json(
+		{ redirectTo: safeRedirectPath(parsed.data.redirectTo) },
+		{ headers: { 'cache-control': 'no-store' } }
+	);
 };

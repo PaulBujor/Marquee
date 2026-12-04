@@ -3,7 +3,8 @@ import { eq } from 'drizzle-orm';
 import { createTestDb } from '#lib/server/db/test-db.js';
 import { apiTokens, users } from '#lib/server/db/schema.js';
 import { generateToken, hashToken } from '#lib/server/auth/tokens.js';
-import { authenticateApiToken, createApiToken } from './auth';
+import { setTestBindings, testWaitUntil } from '#lib/server/test/cloudflare-workers.js';
+import { authenticateApiToken, createApiToken, TOKEN_LAST_USED_REFRESH_MS } from './auth';
 
 type Db = ReturnType<typeof createTestDb>;
 
@@ -11,6 +12,7 @@ let db: Db;
 
 beforeEach(() => {
 	db = createTestDb();
+	setTestBindings({});
 });
 
 async function seedUser(email: string): Promise<string> {
@@ -121,14 +123,40 @@ describe('authenticateApiToken', () => {
 		expect(await authenticateApiToken(request, db)).toBeNull();
 	});
 
-	it('leaves lastUsedAt alone, so authenticating is a pure read', async () => {
-		const userId = await seedUser('readonly@example.com');
-		const { token, row } = await createApiToken(db, userId, 'read');
+	it('updates lastUsedAt when unset and throttles repeated writes within 24h', async () => {
+		const userId = await seedUser('used@example.com');
+		const { token, row } = await createApiToken(db, userId, 'tv');
 
 		await authenticateApiToken(bearer(token), db);
+		await Promise.all(testWaitUntil());
 
-		const [after] = await db.select().from(apiTokens).where(eq(apiTokens.id, row.id)).limit(1);
-		expect(after.lastUsedAt).toBeNull();
+		const [first] = await db.select().from(apiTokens).where(eq(apiTokens.id, row.id)).limit(1);
+		expect(first.lastUsedAt).not.toBeNull();
+
+		const pendingBeforeSecond = testWaitUntil().length;
+		await authenticateApiToken(bearer(token), db);
+		expect(testWaitUntil().length).toBe(pendingBeforeSecond);
+
+		// A stale timestamp older than 24h triggers another refresh.
+		await db
+			.update(apiTokens)
+			.set({ lastUsedAt: new Date(Date.now() - TOKEN_LAST_USED_REFRESH_MS - 1000) })
+			.where(eq(apiTokens.id, row.id));
+		await authenticateApiToken(bearer(token), db);
+		expect(testWaitUntil().length).toBe(pendingBeforeSecond + 1);
+	});
+
+	it('rejects tokens owned by blocked or pending accounts', async () => {
+		const blockedId = await seedUser('blocked-api@example.com');
+		const pendingId = await seedUser('pending-api@example.com');
+		const blocked = await createApiToken(db, blockedId, 'blocked');
+		const pending = await createApiToken(db, pendingId, 'pending');
+
+		await db.update(users).set({ status: 'blocked' }).where(eq(users.id, blockedId));
+		await db.update(users).set({ status: 'pending' }).where(eq(users.id, pendingId));
+
+		expect(await authenticateApiToken(bearer(blocked.token), db)).toBeNull();
+		expect(await authenticateApiToken(bearer(pending.token), db)).toBeNull();
 	});
 
 	it('stops authenticating once the account is deleted', async () => {

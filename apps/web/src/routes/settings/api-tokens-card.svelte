@@ -4,8 +4,11 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { sync } from '#lib/client/sync/engine.svelte.js';
+	import ReauthDialog from '#lib/components/reauth-dialog.svelte';
 	import CopyIcon from '@lucide/svelte/icons/copy';
 	import TrashIcon from '@lucide/svelte/icons/trash-2';
+
+	let { email = '' }: { email?: string } = $props();
 
 	interface TokenRow {
 		id: string;
@@ -26,9 +29,18 @@
 	let plaintext = $state<string | null>(null);
 	let copied = $state(false);
 	let confirming = $state<string | null>(null);
+	let reauthOpen = $state(false);
+	let reauthRetry = $state<(() => void) | null>(null);
 
 	const online = $derived(sync.online);
 	const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+
+	function onReauth() {
+		reauthOpen = false;
+		const retry = reauthRetry;
+		reauthRetry = null;
+		retry?.();
+	}
 
 	async function loadTokens() {
 		try {
@@ -54,8 +66,15 @@
 				headers: { 'content-type': 'application/json' },
 				body: JSON.stringify({ label })
 			});
+			if (res.status === 403 && email) {
+				reauthRetry = () => void createToken();
+				reauthOpen = true;
+				return;
+			}
 			if (!res.ok) {
-				error = res.status === 400 ? 'Give the token a name.' : "Couldn't create a token.";
+				if (res.status === 400) error = 'Give the token a name.';
+				else if (res.status === 409) error = 'Too many active tokens — revoke an unused one first.';
+				else error = "Couldn't create a token.";
 				return;
 			}
 			plaintext = ((await res.json()) as { token: string }).token;
@@ -201,3 +220,12 @@
 		{/if}
 	</Card.Content>
 </Card.Root>
+
+{#if email}
+	<ReauthDialog
+		bind:open={reauthOpen}
+		{email}
+		redirectTo="/settings/security"
+		onSuccess={onReauth}
+	/>
+{/if}

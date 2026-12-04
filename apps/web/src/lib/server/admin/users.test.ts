@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { createTestDb } from '#lib/server/db/test-db.js';
-import { adminAudit, sessions, users } from '#lib/server/db/schema.js';
+import { adminAudit, apiTokens, sessions, users } from '#lib/server/db/schema.js';
+import { createApiToken } from '#lib/server/api/auth.js';
 import { blockUser, enableUser } from './users.js';
 
 type Db = ReturnType<typeof createTestDb>;
@@ -98,6 +99,17 @@ describe('blockUser', () => {
 			ok: false,
 			refusal: 'not-found'
 		});
+	});
+
+	it('revokes active API tokens atomically when blocking a user', async () => {
+		const db = createTestDb();
+		await seed(db);
+		const { row } = await createApiToken(db, 'user-1', 'script');
+
+		expect(await blockUser(db, actor, 'user-1', 'abuse')).toMatchObject({ ok: true });
+
+		const [stored] = await db.select().from(apiTokens).where(eq(apiTokens.id, row.id));
+		expect(stored.revokedAt).not.toBeNull();
 	});
 });
 

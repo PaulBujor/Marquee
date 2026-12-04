@@ -18,8 +18,12 @@ export function normalizeEmail(email: string): string {
 export const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 export const CODE_REGEX = /^\d{6}$/;
 
-/** A user-entered email address (trimmed, permissive shape). */
-export const emailField = z.string().trim().regex(EMAIL_REGEX, 'Enter a valid email address.');
+/** A user-entered email address (trimmed, permissive shape, RFC 5321 max 254 chars). */
+export const emailField = z
+	.string()
+	.trim()
+	.max(254, 'Email address is too long.')
+	.regex(EMAIL_REGEX, 'Enter a valid email address.');
 
 /** A 6-digit one-time code. */
 export const codeField = z.string().trim().regex(CODE_REGEX, 'Enter the 6-digit code.');

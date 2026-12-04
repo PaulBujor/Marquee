@@ -1,5 +1,4 @@
 import { env } from '#lib/server/bindings.js';
-import { error } from '@sveltejs/kit';
 import { sequence, type Handle, type HandleServerError } from '@sveltejs/kit/hooks';
 import { isAdminPath } from '#lib/server/admin/guard.js';
 import { createDb } from '#lib/server/db/index.js';
@@ -45,15 +44,19 @@ const authentication: Handle = async ({ event, resolve }) => {
 };
 
 // Ahead of routing, so endpoints and `__data.json` fetches are covered as well as pages and actions;
-// layout loads never run for those, which is why the gate cannot live in the layout alone.
+// returning a Response rather than throwing avoids unwinding past `securityHeaders`.
 const adminOnly: Handle = async ({ event, resolve }) => {
 	if (!isAdminPath(event.url.pathname)) return resolve(event);
-	if (event.locals.user?.role !== 'admin') error(404, 'Not found');
+	if (event.locals.user?.role !== 'admin') {
+		return new Response('Not found', {
+			status: 404,
+			headers: { 'content-type': 'text/plain; charset=utf-8' }
+		});
+	}
 	return resolve(event);
 };
 
-// Baseline security headers on every response. CSP is configured separately via kit.csp
-// in svelte.config.js (it needs SvelteKit's nonce/hash augmentation for inline scripts).
+// Baseline security headers on every response (runs outermost so 429s and 404s receive them too).
 const securityHeaders: Handle = async ({ event, resolve }) => {
 	const response = await resolve(event);
 	response.headers.set('X-Content-Type-Options', 'nosniff');
@@ -103,12 +106,12 @@ const actorRateLimit: Handle = async ({ event, resolve }) => {
 };
 
 export const handle: Handle = sequence(
+	securityHeaders,
 	rateLimit,
 	database,
 	authentication,
 	adminOnly,
-	actorRateLimit,
-	securityHeaders
+	actorRateLimit
 );
 
 // Central capture for **unexpected** server errors (uncaught throws in load/actions/endpoints —

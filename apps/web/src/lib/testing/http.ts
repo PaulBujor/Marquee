@@ -33,7 +33,9 @@ export interface CallOptions {
 	/** Extra request headers, e.g. `x-cron-key` for the internal cron and queue routes. */
 	headers?: Record<string, string>;
 	/** Session identity. Null is the external API's case — no session, so the token must decide. */
-	user?: { id: string } | null;
+	user?: { id: string; email?: string } | null;
+	/** Session metadata for recent-sign-in checks; defaults to fresh when `user` is present. */
+	session?: { createdAt: Date } | null;
 	/** Null simulates a request with no D1 binding. */
 	db?: TestDb | null;
 	params?: Record<string, string>;
@@ -43,7 +45,11 @@ export interface CallOptions {
 export interface TestEvent {
 	request: Request;
 	url: URL;
-	locals: { db?: TestDb; user: { id: string } | null };
+	locals: {
+		db?: TestDb;
+		user: { id: string; email?: string } | null;
+		session: { createdAt: Date } | null;
+	};
 	params: Record<string, string>;
 }
 
@@ -83,6 +89,7 @@ async function callHandler(
 		body,
 		headers: extraHeaders = {},
 		user = null,
+		session = user ? { createdAt: new Date() } : null,
 		db: database = db,
 		params = {}
 	} = options;
@@ -98,7 +105,12 @@ async function callHandler(
 		headers,
 		body: body === undefined ? undefined : JSON.stringify(body)
 	});
-	const event: TestEvent = { request, url, locals: { db: database ?? undefined, user }, params };
+	const event: TestEvent = {
+		request,
+		url,
+		locals: { db: database ?? undefined, user, session },
+		params
+	};
 
 	try {
 		const response = await handler(event as never);

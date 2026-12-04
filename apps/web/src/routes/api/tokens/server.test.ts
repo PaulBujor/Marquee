@@ -2,6 +2,9 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { createTestApi, type TestApi } from '#lib/testing/http.js';
 import { apiTokens } from '#lib/server/db/schema.js';
+import { createApiToken } from '#lib/server/api/auth.js';
+import { API_TOKENS_MAX_ACTIVE } from '#lib/server/api/tokens.js';
+import { REAUTH_WINDOW_MS } from '#lib/server/auth/passkey.js';
 import { GET as LIBRARY_GET } from '../v1/library/+server';
 import { GET, POST } from './+server';
 import { DELETE } from './[id]/+server';
@@ -118,6 +121,40 @@ describe('POST /api/tokens', () => {
 
 		const { tokens } = await listFor(BOB);
 		expect(tokens.map((t) => t.id)).toEqual([api.bob.row.id]);
+	});
+
+	it('requires a recent sign-in and enforces the active token cap with no-store headers', async () => {
+		const missingSession = await api.call(POST, {
+			path: '/api/tokens',
+			method: 'POST',
+			user: { id: ALICE },
+			session: null,
+			body: { label: 'stale' }
+		});
+		expect(missingSession.status).toBe(403);
+
+		const staleSession = await api.call(POST, {
+			path: '/api/tokens',
+			method: 'POST',
+			user: { id: ALICE },
+			session: { createdAt: new Date(Date.now() - REAUTH_WINDOW_MS - 1000) },
+			body: { label: 'stale' }
+		});
+		expect(staleSession.status).toBe(403);
+
+		for (let i = 1; i < API_TOKENS_MAX_ACTIVE; i++) {
+			await createApiToken(api.db, ALICE, `t-${i}`);
+		}
+		const overCap = await api.call(POST, {
+			path: '/api/tokens',
+			method: 'POST',
+			user: { id: ALICE },
+			body: { label: 'one-too-many' }
+		});
+		expect(overCap.status).toBe(409);
+
+		const listRes = await api.call(GET, { path: '/api/tokens', user: { id: ALICE } });
+		expect(listRes.headers.get('cache-control')).toBe('no-store');
 	});
 });
 

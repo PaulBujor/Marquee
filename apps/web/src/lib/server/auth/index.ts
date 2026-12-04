@@ -1,4 +1,4 @@
-import { and, count, desc, eq, gte, isNull, sql } from 'drizzle-orm';
+import { and, count, desc, eq, gte, isNull, lt, sql } from 'drizzle-orm';
 import type { createDb } from '#lib/server/db/index.js';
 import { loginTokens, users, type User } from '#lib/server/db/schema.js';
 import type { EmailSender } from '#lib/server/email/index.js';
@@ -7,6 +7,8 @@ import {
 	renderMagicLinkAndCodeEmail,
 	renderWaitlistEmail
 } from '#lib/server/email/templates.js';
+import { normalizeClientIp } from '#lib/server/http/rate-limit.js';
+import { timingSafeEqual } from '#lib/server/http/secret.js';
 import { createSession } from './session';
 import { deleteUserCascade } from './deletion.js';
 import { generateCode, generateToken, hashToken } from './tokens';
@@ -47,15 +49,16 @@ export async function requestSignIn(opts: {
 	redirectTo?: string | null;
 }): Promise<RequestResult> {
 	const email = normalizeEmail(opts.email);
+	const ip = normalizeClientIp(opts.ip);
 	const user = (await opts.db.select().from(users).where(eq(users.email, email)).limit(1)).at(0);
 
 	if (!user) return { kind: 'unknown' };
 	if (user.status === 'blocked') return { kind: 'blocked' };
 	if (user.status === 'pending') return { kind: 'waitlisted' };
-	if (await isRateLimited(opts.db, email, opts.ip)) return { kind: 'rate_limited' };
+	if (await isRateLimited(opts.db, email, ip)) return { kind: 'rate_limited' };
 
 	if (opts.mode === 'standalone') {
-		const { code, supersede, insert } = await codeWrites(opts.db, email, opts.ip);
+		const { code, supersede, insert } = await codeWrites(opts.db, email, ip);
 		await opts.db.batch([supersede, insert]);
 		await opts.sender.send({
 			to: email,
@@ -65,12 +68,12 @@ export async function requestSignIn(opts: {
 		return { kind: 'sent', method: 'code' };
 	}
 
-	const { code, supersede, insert: codeInsert } = await codeWrites(opts.db, email, opts.ip);
+	const { code, supersede, insert: codeInsert } = await codeWrites(opts.db, email, ip);
 	const { url, insert: linkInsert } = await linkWrite(
 		opts.db,
 		email,
 		opts.origin,
-		opts.ip,
+		ip,
 		opts.redirectTo
 	);
 	await opts.db.batch([supersede, codeInsert, linkInsert]);
@@ -86,17 +89,11 @@ export async function requestSignIn(opts: {
 async function codeWrites(db: Db, email: string, ip?: string | null) {
 	const code = generateCode();
 	const tokenHash = await hashToken(code);
-	// One live code per email: verify can't disambiguate two issued in the same second.
+	// Supersede all live tokens (both code and companion magic link) so old links don't linger across re-requests.
 	const supersede = db
 		.update(loginTokens)
 		.set({ consumedAt: new Date() })
-		.where(
-			and(
-				eq(loginTokens.email, email),
-				eq(loginTokens.kind, 'code'),
-				isNull(loginTokens.consumedAt)
-			)
-		);
+		.where(and(eq(loginTokens.email, email), isNull(loginTokens.consumedAt)));
 	const insert = db.insert(loginTokens).values({
 		email,
 		tokenHash,
@@ -136,9 +133,10 @@ export async function joinWaitlist(
 	db: Db,
 	rawEmail: string,
 	sender: EmailSender,
-	ip?: string | null
+	rawIp?: string | null
 ): Promise<JoinResult> {
 	const email = normalizeEmail(rawEmail);
+	const ip = normalizeClientIp(rawIp);
 	const existing = (await db.select().from(users).where(eq(users.email, email)).limit(1)).at(0);
 	if (existing) {
 		return existing.status === 'blocked' ? { kind: 'blocked' } : { kind: 'already' };
@@ -201,7 +199,8 @@ export async function verifyCode(db: Db, rawEmail: string, code: string): Promis
 				and(
 					eq(loginTokens.email, email),
 					eq(loginTokens.kind, 'code'),
-					isNull(loginTokens.consumedAt)
+					isNull(loginTokens.consumedAt),
+					lt(loginTokens.attempts, CODE_MAX_ATTEMPTS)
 				)
 			)
 			.orderBy(desc(loginTokens.createdAt))
@@ -211,22 +210,26 @@ export async function verifyCode(db: Db, rawEmail: string, code: string): Promis
 	if (!row) return { ok: false, reason: 'invalid' };
 	if (row.expiresAt.getTime() <= Date.now()) return { ok: false, reason: 'expired' };
 
-	if ((await hashToken(code)) !== row.tokenHash) {
-		// Atomic increment so concurrent wrong guesses can't lose a count; a missing row was purged.
+	if (!(await timingSafeEqual(await hashToken(code), row.tokenHash))) {
+		const nowSeconds = Math.floor(Date.now() / 1000);
+		// Single atomic increment + lockout so concurrent bursts cannot slip a guess past attempt 5.
 		const incremented = await db
 			.update(loginTokens)
-			.set({ attempts: sql`${loginTokens.attempts} + 1` })
-			.where(eq(loginTokens.id, row.id))
+			.set({
+				attempts: sql`${loginTokens.attempts} + 1`,
+				consumedAt: sql`case when ${loginTokens.attempts} + 1 >= ${CODE_MAX_ATTEMPTS} then ${nowSeconds} else ${loginTokens.consumedAt} end`
+			})
+			.where(
+				and(
+					eq(loginTokens.id, row.id),
+					isNull(loginTokens.consumedAt),
+					lt(loginTokens.attempts, CODE_MAX_ATTEMPTS)
+				)
+			)
 			.returning({ attempts: loginTokens.attempts });
 		const attempts = incremented.at(0)?.attempts;
-		if (attempts === undefined) return { ok: false, reason: 'invalid' };
-		if (attempts >= CODE_MAX_ATTEMPTS) {
-			await db
-				.update(loginTokens)
-				.set({ consumedAt: new Date() })
-				.where(eq(loginTokens.id, row.id));
-			return { ok: false, reason: 'too_many_attempts' };
-		}
+		if (attempts === undefined) return { ok: false, reason: 'too_many_attempts' };
+		if (attempts >= CODE_MAX_ATTEMPTS) return { ok: false, reason: 'too_many_attempts' };
 		return { ok: false, reason: 'invalid' };
 	}
 
@@ -234,12 +237,25 @@ export async function verifyCode(db: Db, rawEmail: string, code: string): Promis
 }
 
 async function consumeAndMint(db: Db, id: string, email: string): Promise<VerifyResult> {
+	const now = new Date();
 	const consumed = await db
 		.update(loginTokens)
-		.set({ consumedAt: new Date() })
-		.where(and(eq(loginTokens.id, id), isNull(loginTokens.consumedAt)))
+		.set({ consumedAt: now })
+		.where(
+			and(
+				eq(loginTokens.id, id),
+				isNull(loginTokens.consumedAt),
+				lt(loginTokens.attempts, CODE_MAX_ATTEMPTS)
+			)
+		)
 		.returning({ id: loginTokens.id });
 	if (consumed.length === 0) return { ok: false, reason: 'invalid' };
+
+	// Invalidate companion link/code tokens issued for the same sign-in once one succeeds.
+	await db
+		.update(loginTokens)
+		.set({ consumedAt: now })
+		.where(and(eq(loginTokens.email, email), isNull(loginTokens.consumedAt)));
 
 	const user = (await db.select().from(users).where(eq(users.email, email)).limit(1)).at(0);
 	if (!user || user.status !== 'enabled') return { ok: false, reason: 'not_allowed' };

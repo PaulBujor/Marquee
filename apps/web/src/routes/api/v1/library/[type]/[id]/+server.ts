@@ -73,5 +73,5 @@ export const PATCH: RequestHandler = async ({ request, locals, params }) => {
 
 	const entry = await readLibraryEntry(locals.db, identity.userId, mediaId);
 	if (!entry) return problem(404, 'Not found', { detail: 'No such title in your library.' });
-	return json(entry);
+	return json(entry, { headers: { 'cache-control': 'no-store' } });
 };

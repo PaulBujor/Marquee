@@ -1,8 +1,10 @@
-import { and, count, desc, eq, gte, isNull, sql, type SQL } from 'drizzle-orm';
+import { and, count, desc, eq, gte, isNull, lt, sql, type SQL } from 'drizzle-orm';
 import type { createDb } from '#lib/server/db/index.js';
-import { emailChangeTokens, users, type User } from '#lib/server/db/schema.js';
+import { apiTokens, emailChangeTokens, users, type User } from '#lib/server/db/schema.js';
 import type { EmailSender } from '#lib/server/email/index.js';
 import { renderEmailChangeCode } from '#lib/server/email/templates.js';
+import { normalizeClientIp } from '#lib/server/http/rate-limit.js';
+import { timingSafeEqual } from '#lib/server/http/secret.js';
 import { EMAIL_REGEX, normalizeEmail } from './validation';
 import { generateCode, hashToken } from './tokens';
 import { invalidateOtherSessions } from './session';
@@ -43,11 +45,7 @@ export async function requestEmailChange(opts: {
 	if (!EMAIL_REGEX.test(newEmail)) return { kind: 'invalid' };
 	if (newEmail === opts.user.email) return { kind: 'unchanged' };
 
-	const taken = (
-		await opts.db.select({ id: users.id }).from(users).where(eq(users.email, newEmail)).limit(1)
-	).at(0);
-	if (taken) return { kind: 'taken' };
-
+	const ip = normalizeClientIp(opts.ip);
 	const since = new Date(Date.now() - RATE_WINDOW_MS);
 	const countSince = async (where: SQL): Promise<number> => {
 		const [{ n }] = await opts.db
@@ -61,11 +59,14 @@ export async function requestEmailChange(opts: {
 		return { kind: 'rate_limited' };
 	if ((await countSince(eq(emailChangeTokens.newEmail, newEmail))) >= MAX_REQUESTS_PER_EMAIL)
 		return { kind: 'rate_limited' };
-	if (
-		opts.ip &&
-		(await countSince(eq(emailChangeTokens.requestIp, opts.ip))) >= MAX_REQUESTS_PER_IP
-	)
+	if (ip && (await countSince(eq(emailChangeTokens.requestIp, ip))) >= MAX_REQUESTS_PER_IP)
 		return { kind: 'rate_limited' };
+
+	// Check availability after throttling so probing registered emails hits the caller's rate limit.
+	const taken = (
+		await opts.db.select({ id: users.id }).from(users).where(eq(users.email, newEmail)).limit(1)
+	).at(0);
+	if (taken) return { kind: 'taken' };
 
 	await opts.db
 		.update(emailChangeTokens)
@@ -77,7 +78,7 @@ export async function requestEmailChange(opts: {
 		userId: opts.user.id,
 		newEmail,
 		tokenHash: await hashToken(code),
-		requestIp: opts.ip ?? null,
+		requestIp: ip,
 		expiresAt: new Date(Date.now() + EMAIL_CHANGE_TTL_MS)
 	});
 	await opts.sender.send({
@@ -99,7 +100,13 @@ export async function verifyEmailChange(opts: {
 		await opts.db
 			.select()
 			.from(emailChangeTokens)
-			.where(and(eq(emailChangeTokens.userId, opts.user.id), isNull(emailChangeTokens.consumedAt)))
+			.where(
+				and(
+					eq(emailChangeTokens.userId, opts.user.id),
+					isNull(emailChangeTokens.consumedAt),
+					lt(emailChangeTokens.attempts, MAX_ATTEMPTS)
+				)
+			)
 			.orderBy(desc(emailChangeTokens.createdAt))
 			.limit(1)
 	).at(0);
@@ -107,29 +114,39 @@ export async function verifyEmailChange(opts: {
 	if (!row) return { ok: false, reason: 'invalid' };
 	if (row.expiresAt.getTime() <= Date.now()) return { ok: false, reason: 'expired' };
 
-	if ((await hashToken(opts.code)) !== row.tokenHash) {
-		// Atomic increment so concurrent wrong guesses can't lose a count; a missing row means consumed or purged.
+	if (!(await timingSafeEqual(await hashToken(opts.code), row.tokenHash))) {
+		const nowSeconds = Math.floor(Date.now() / 1000);
+		// Single atomic increment + lockout so concurrent guesses cannot slip past MAX_ATTEMPTS.
 		const incremented = await opts.db
 			.update(emailChangeTokens)
-			.set({ attempts: sql`${emailChangeTokens.attempts} + 1` })
-			.where(eq(emailChangeTokens.id, row.id))
+			.set({
+				attempts: sql`${emailChangeTokens.attempts} + 1`,
+				consumedAt: sql`case when ${emailChangeTokens.attempts} + 1 >= ${MAX_ATTEMPTS} then ${nowSeconds} else ${emailChangeTokens.consumedAt} end`
+			})
+			.where(
+				and(
+					eq(emailChangeTokens.id, row.id),
+					isNull(emailChangeTokens.consumedAt),
+					lt(emailChangeTokens.attempts, MAX_ATTEMPTS)
+				)
+			)
 			.returning({ attempts: emailChangeTokens.attempts });
 		const attempts = incremented.at(0)?.attempts;
-		if (attempts === undefined) return { ok: false, reason: 'invalid' };
-		if (attempts >= MAX_ATTEMPTS) {
-			await opts.db
-				.update(emailChangeTokens)
-				.set({ consumedAt: new Date() })
-				.where(eq(emailChangeTokens.id, row.id));
-			return { ok: false, reason: 'too_many_attempts' };
-		}
+		if (attempts === undefined) return { ok: false, reason: 'too_many_attempts' };
+		if (attempts >= MAX_ATTEMPTS) return { ok: false, reason: 'too_many_attempts' };
 		return { ok: false, reason: 'invalid' };
 	}
 
 	const consumed = await opts.db
 		.update(emailChangeTokens)
 		.set({ consumedAt: new Date() })
-		.where(and(eq(emailChangeTokens.id, row.id), isNull(emailChangeTokens.consumedAt)))
+		.where(
+			and(
+				eq(emailChangeTokens.id, row.id),
+				isNull(emailChangeTokens.consumedAt),
+				lt(emailChangeTokens.attempts, MAX_ATTEMPTS)
+			)
+		)
 		.returning({ id: emailChangeTokens.id });
 	if (consumed.length === 0) return { ok: false, reason: 'invalid' };
 
@@ -140,7 +157,14 @@ export async function verifyEmailChange(opts: {
 	if (taken) return { ok: false, reason: 'taken' };
 
 	const previousEmail = opts.user.email;
-	await opts.db.update(users).set({ email: row.newEmail }).where(eq(users.id, opts.user.id));
+	const now = new Date();
+	await opts.db.batch([
+		opts.db.update(users).set({ email: row.newEmail }).where(eq(users.id, opts.user.id)),
+		opts.db
+			.update(apiTokens)
+			.set({ revokedAt: now })
+			.where(and(eq(apiTokens.userId, opts.user.id), isNull(apiTokens.revokedAt)))
+	]);
 
 	// Sign-in is keyed on the address, so an email change drops every other session; best-effort, since it's already committed.
 	try {

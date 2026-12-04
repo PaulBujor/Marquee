@@ -22,5 +22,5 @@ export const POST: RequestHandler = async ({ locals, url, cookies, getClientAddr
 		});
 
 	setChallengeCookie(cookies, PASSKEY_COOKIE, result.challengeId);
-	return json(result.options);
+	return json(result.options, { headers: { 'cache-control': 'no-store' } });
 };
