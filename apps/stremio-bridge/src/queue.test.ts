@@ -37,6 +37,7 @@ const env = (BRIDGES = memoryKv(), ROOMS = fakeRooms().binding): Env => ({
 	BRIDGES,
 	INBOUND: fakeQueue().binding,
 	HANDLE_ROOM: ROOMS,
+	CONFIGURE_LIMITER: { limit: async () => ({ success: true }) },
 	MARQUEE: marquee.fetcher,
 	MARQUEE_API_URL: MARQUEE,
 	STREMIO_API_URL: STREMIO
