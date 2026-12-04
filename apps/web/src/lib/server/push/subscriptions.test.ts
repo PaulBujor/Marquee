@@ -45,6 +45,8 @@ describe('pushSubscribeSchema', () => {
 		expect(
 			pushSubscribeSchema.safeParse({ ...input(), keys: { p256dh: '', auth: '' } }).success
 		).toBe(false);
+		expect(pushSubscribeSchema.safeParse(input({ timezone: 'Not/A_Zone' })).success).toBe(false);
+		expect(pushSubscribeSchema.safeParse(input({ timezone: '' })).success).toBe(false);
 	});
 });
 

@@ -104,7 +104,8 @@ export const emailChangeTokens = sqliteTable(
 	(table) => [
 		index('email_change_tokens_user_id_idx').on(table.userId),
 		index('email_change_tokens_new_email_idx').on(table.newEmail),
-		index('email_change_tokens_request_ip_idx').on(table.requestIp)
+		index('email_change_tokens_request_ip_idx').on(table.requestIp),
+		index('email_change_tokens_expires_at_idx').on(table.expiresAt)
 	]
 );
 
@@ -250,7 +251,9 @@ export const events = sqliteTable(
 	},
 	(table) => [
 		primaryKey({ columns: [table.userId, table.id] }),
-		uniqueIndex('events_user_sequence_idx').on(table.userId, table.sequence)
+		uniqueIndex('events_user_sequence_idx').on(table.userId, table.sequence),
+		index('events_user_origin_sequence_idx').on(table.userId, table.origin, table.sequence),
+		index('events_api_token_id_idx').on(table.apiTokenId)
 	]
 );
 
@@ -293,7 +296,7 @@ export const media = sqliteTable(
 		refreshedAt: integer('refreshed_at').notNull().default(0),
 		// Epoch ms of the last IMDb backfill attempt; null means never attempted.
 		imdbCheckedAt: integer('imdb_checked_at'),
-		// Epoch ms TMDB last confirmed this title is gone (a 404); null means available. Never terminal — a later check clears it.
+		// Unix seconds TMDB last confirmed this title is gone (a 404); null means available. Never terminal — a later check clears it.
 		unavailableAt: integer('unavailable_at', { mode: 'timestamp' }),
 		// Epoch ms, not seconds: an LWW clock compared against event `clientCreatedAt`, so units must match.
 		updatedAt: integer('updated_at')
@@ -308,6 +311,7 @@ export const media = sqliteTable(
 		index('media_type_release_date_idx').on(table.type, table.releaseDate),
 		// A between-seasons show has `in_production` false but an airing status, so that branch needs its own index.
 		index('media_type_status_idx').on(table.type, table.status),
+		index('media_type_refreshed_at_idx').on(table.type, table.refreshedAt),
 		index('media_owner_idx').on(table.ownerUserId)
 	]
 );
@@ -445,7 +449,10 @@ export const tracking = sqliteTable(
 			.notNull()
 			.$defaultFn(() => new Date())
 	},
-	(table) => [index('tracking_user_status_idx').on(table.userId, table.status)]
+	(table) => [
+		index('tracking_user_status_idx').on(table.userId, table.status),
+		index('tracking_user_added_at_id_idx').on(table.userId, table.addedAt, table.id)
+	]
 );
 
 /** Progress rings are derived from these rows, never stored; `updatedAt` is the epoch-ms LWW clock. */
@@ -519,7 +526,10 @@ export const notificationLog = sqliteTable(
 			.notNull()
 			.$defaultFn(() => new Date())
 	},
-	(table) => [index('notification_log_user_id_idx').on(table.userId)]
+	(table) => [
+		index('notification_log_user_id_idx').on(table.userId),
+		index('notification_log_sent_at_idx').on(table.sentAt)
+	]
 );
 
 export type NotificationLogRow = typeof notificationLog.$inferSelect;
@@ -551,7 +561,7 @@ export const sharePreviews = sqliteTable(
 			.notNull()
 			.$defaultFn(() => new Date())
 	},
-	(table) => [index('share_previews_title_type_idx').on(table.titleType)]
+	(table) => [index('share_previews_updated_at_idx').on(table.updatedAt)]
 );
 
 export type SharePreviewRow = typeof sharePreviews.$inferSelect;
@@ -568,7 +578,10 @@ export const sharePreviewWarms = sqliteTable(
 			.notNull()
 			.$defaultFn(() => new Date())
 	},
-	(table) => [index('share_preview_warms_user_created_idx').on(table.userId, table.createdAt)]
+	(table) => [
+		index('share_preview_warms_user_created_idx').on(table.userId, table.createdAt),
+		index('share_preview_warms_created_at_idx').on(table.createdAt)
+	]
 );
 
 export type SharePreviewWarmRow = typeof sharePreviewWarms.$inferSelect;

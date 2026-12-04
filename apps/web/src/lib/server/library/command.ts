@@ -14,6 +14,7 @@ import { applyEvents, type EventOrigin } from '#lib/server/sync/projection.js';
 import {
 	TRACKING_STATUSES,
 	createEvent,
+	trackingKey,
 	type EventEnvelope,
 	type EventPayloadMap,
 	type ServerEvent,
@@ -108,7 +109,7 @@ export async function applyLibraryCommand(
 			removed: tracking.removed
 		})
 		.from(tracking)
-		.where(and(eq(tracking.userId, userId), eq(tracking.mediaId, mediaId)))
+		.where(eq(tracking.id, trackingKey(userId, mediaId)))
 		.limit(1);
 	const live = current !== undefined && !current.removed;
 
@@ -204,9 +205,10 @@ export async function applyLibraryCommand(
 	const addedStatus = (implied: TrackingStatus): TrackingStatus =>
 		command.status ?? current?.status ?? implied;
 
+	let nextClock = Date.now();
 	const events: EventEnvelope[] = [];
 	const emit = <T extends SyncEventType>(type: T, payload: EventPayloadMap[T]): void => {
-		events.push(createEvent(type, mediaId, payload, API_DEVICE_ID));
+		events.push(createEvent(type, mediaId, payload, API_DEVICE_ID, nextClock++));
 	};
 
 	if (!live && wantsLive) {

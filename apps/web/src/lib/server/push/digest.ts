@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, gte, inArray, isNull, like, lte, min, or, type SQL } from 'drizzle-orm';
+import { and, desc, eq, gt, gte, inArray, isNull, like, lte, min } from 'drizzle-orm';
 import {
 	episodes as episodesTable,
 	episodeWatches as episodeWatchesTable,
@@ -457,24 +457,24 @@ export async function sendNewReleaseDigest(
 	if (dueTimezones.length === 0) return { dueUsers: 0, sent: 0, pruned: 0 };
 
 	const dueNamedTimezones = dueTimezones.filter((tz): tz is string => tz !== null);
-	const dueTimezoneConditions = [
-		dueNamedTimezones.length > 0
-			? inArray(pushSubscriptions.timezone, dueNamedTimezones)
-			: undefined,
-		dueTimezones.includes(null) ? isNull(pushSubscriptions.timezone) : undefined
-	].filter((condition): condition is SQL => condition !== undefined);
+	const candidateQueries = [
+		...chunkIds(dueNamedTimezones).map((tzChunk) => inArray(pushSubscriptions.timezone, tzChunk)),
+		...(dueTimezones.includes(null) ? [isNull(pushSubscriptions.timezone)] : [])
+	];
 
 	// Two passes, so the hourly run doesn't pull every device's key material to discard 23/24 of it.
-	const candidates = await db
-		.select({
-			userId: pushSubscriptions.userId,
-			timezone: pushSubscriptions.timezone,
-			lastUsedAt: pushSubscriptions.lastUsedAt
-		})
-		.from(pushSubscriptions)
-		.where(
-			dueTimezoneConditions.length === 1 ? dueTimezoneConditions[0] : or(...dueTimezoneConditions)
-		);
+	const candidates: { userId: string; timezone: string | null; lastUsedAt: Date }[] = [];
+	for (const condition of candidateQueries) {
+		const rows = await db
+			.select({
+				userId: pushSubscriptions.userId,
+				timezone: pushSubscriptions.timezone,
+				lastUsedAt: pushSubscriptions.lastUsedAt
+			})
+			.from(pushSubscriptions)
+			.where(condition);
+		candidates.push(...rows);
+	}
 	if (candidates.length === 0) return { dueUsers: 0, sent: 0, pruned: 0 };
 
 	const tzByUser = new Map<string, { timezone: string | null; lastUsedAt: Date }>();

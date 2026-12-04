@@ -1,4 +1,6 @@
 import { and, eq, inArray } from 'drizzle-orm';
+import type { BatchItem } from 'drizzle-orm/batch';
+import { chunkBySize, chunkIds } from '#lib/server/db/chunk.js';
 import type { createDb } from '#lib/server/db/index.js';
 import {
 	apiTokens,
@@ -36,25 +38,34 @@ export const DELETE_REFUSALS: Record<DeleteRefusal, string> = {
 	'last-admin': 'This is the last admin — promote someone else first.'
 };
 
+const BATCH_STATEMENTS = 90;
+
+type Statement = BatchItem<'sqlite'>;
+
 /**
  * Every row a user owns, children before parents. Seasons and episodes are keyed by `media_id`, so
  * deleting the media the user owns takes them and its credits with it; catalog rows nobody owns stay.
  */
-export async function deleteUserCascade(db: Db, user: Pick<User, 'id' | 'email'>): Promise<void> {
+export async function deleteUserCascade(
+	db: Db,
+	user: Pick<User, 'id' | 'email'>,
+	extraStatements: Statement[] = []
+): Promise<void> {
 	const mediaIds = (
 		await db.select({ id: media.id }).from(media).where(eq(media.ownerUserId, user.id))
 	).map((row) => row.id);
 
-	const statements = [];
-	if (mediaIds.length) {
-		statements.push(
-			db.delete(credits).where(inArray(credits.mediaId, mediaIds)),
-			db.delete(episodes).where(inArray(episodes.mediaId, mediaIds)),
-			db.delete(seasons).where(inArray(seasons.mediaId, mediaIds))
+	const childStatements: Statement[] = [];
+	for (const ids of chunkIds(mediaIds)) {
+		childStatements.push(
+			db.delete(credits).where(inArray(credits.mediaId, ids)),
+			db.delete(episodes).where(inArray(episodes.mediaId, ids)),
+			db.delete(seasons).where(inArray(seasons.mediaId, ids))
 		);
 	}
 
-	statements.push(
+	const finalStatements: Statement[] = [
+		...extraStatements,
 		db.delete(emailChangeTokens).where(eq(emailChangeTokens.userId, user.id)),
 		db.delete(sessions).where(eq(sessions.userId, user.id)),
 		db.delete(passkeys).where(eq(passkeys.userId, user.id)),
@@ -71,9 +82,18 @@ export async function deleteUserCascade(db: Db, user: Pick<User, 'id' | 'email'>
 		db.delete(media).where(eq(media.ownerUserId, user.id)),
 		db.delete(people).where(eq(people.ownerUserId, user.id)),
 		db.delete(users).where(eq(users.id, user.id))
-	);
+	];
 
-	await db.batch(statements as [never, ...never[]]);
+	// Keep small cascades + extras in a single atomic batch; only split large child-table chunks first.
+	if (childStatements.length + finalStatements.length <= BATCH_STATEMENTS) {
+		await db.batch([...childStatements, ...finalStatements] as [Statement, ...Statement[]]);
+		return;
+	}
+
+	for (const batch of chunkBySize(childStatements, BATCH_STATEMENTS)) {
+		await db.batch(batch as [Statement, ...Statement[]]);
+	}
+	await db.batch(finalStatements as [Statement, ...Statement[]]);
 }
 
 /**
@@ -104,13 +124,15 @@ export async function deleteUser(
 		if (admins.length <= 1) return { ok: false, refusal: 'last-admin' };
 	}
 
-	await auditStatement(db, {
-		actor,
-		action: 'user.purge',
-		target: { type: 'user', id: target.id, label: target.email },
-		ip
-	});
-	await deleteUserCascade(db, target);
+	// Batch the audit insert with the final delete so a cascade failure cannot leave an orphaned audit row.
+	await deleteUserCascade(db, target, [
+		auditStatement(db, {
+			actor,
+			action: 'user.purge',
+			target: { type: 'user', id: target.id, label: target.email },
+			ip
+		})
+	]);
 
 	return { ok: true, email: target.email };
 }

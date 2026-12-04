@@ -103,4 +103,28 @@ describe('sendWaitlistDigest', () => {
 		await sendWaitlistDigest(db, env);
 		expect(sent.map((mail) => mail.to)).toEqual(['admin@example.com']);
 	});
+
+	it('chunks notification_log lookups and inserts past D1 parameter limits (>100 pending users)', async () => {
+		const db = createTestDb();
+		await db
+			.insert(users)
+			.values({ id: 'admin-1', email: 'admin@example.com', status: 'enabled', role: 'admin' });
+		const pendingUsers = Array.from({ length: 120 }, (_, i) => ({
+			id: `waiter-${i}`,
+			email: `waiter-${i}@example.com`,
+			status: 'pending' as const,
+			role: 'user' as const
+		}));
+		await db.insert(users).values(pendingUsers);
+
+		const first = await sendWaitlistDigest(db, env);
+		expect(first).toMatchObject({ pending: 120, admins: 1, sent: 1, skipped: 0 });
+		expect(sent).toHaveLength(1);
+		expect(await db.select().from(notificationLog)).toHaveLength(120);
+
+		sent.length = 0;
+		const second = await sendWaitlistDigest(db, env);
+		expect(second).toMatchObject({ pending: 120, admins: 1, sent: 0, skipped: 1 });
+		expect(sent).toHaveLength(0);
+	});
 });

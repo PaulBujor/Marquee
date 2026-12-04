@@ -1,8 +1,11 @@
 import { and, eq, inArray } from 'drizzle-orm';
+import { chunkBySize, chunkIds, chunkRows } from '#lib/server/db/chunk.js';
 import type { createDb } from '#lib/server/db/index.js';
 import { notificationLog, users } from '#lib/server/db/schema.js';
 import { createEmailSender } from '#lib/server/email/index.js';
 import { renderWaitlistDigestEmail } from '#lib/server/email/templates.js';
+
+const BATCH_STATEMENTS = 90;
 
 type Db = ReturnType<typeof createDb>;
 
@@ -41,11 +44,14 @@ export async function sendWaitlistDigest(
 
 	for (const admin of admins) {
 		const candidateIds = pending.map((entry) => logId(admin.id, entry.id));
-		const logged = await db
-			.select({ id: notificationLog.id })
-			.from(notificationLog)
-			.where(inArray(notificationLog.id, candidateIds));
-		const seen = new Set(logged.map((row) => row.id));
+		const seen = new Set<string>();
+		for (const ids of chunkIds(candidateIds)) {
+			const logged = await db
+				.select({ id: notificationLog.id })
+				.from(notificationLog)
+				.where(inArray(notificationLog.id, ids));
+			for (const row of logged) seen.add(row.id);
+		}
 		const fresh = pending.filter((entry) => !seen.has(logId(admin.id, entry.id)));
 
 		if (fresh.length === 0) {
@@ -67,11 +73,17 @@ export async function sendWaitlistDigest(
 			)
 		});
 
-		await db
-			.insert(notificationLog)
-			.values(
-				fresh.map((entry) => ({ id: logId(admin.id, entry.id), userId: admin.id, sentAt: now }))
-			);
+		const logRows = fresh.map((entry) => ({
+			id: logId(admin.id, entry.id),
+			userId: admin.id,
+			sentAt: now
+		}));
+		const insertStatements = chunkRows(logRows).map((rows) =>
+			db.insert(notificationLog).values(rows).onConflictDoNothing()
+		);
+		for (const batch of chunkBySize(insertStatements, BATCH_STATEMENTS)) {
+			await db.batch(batch as [never, ...never[]]);
+		}
 		sent += 1;
 	}
 
