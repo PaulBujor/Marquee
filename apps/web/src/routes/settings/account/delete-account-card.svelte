@@ -5,6 +5,7 @@
 	import * as Card from '#lib/components/ui/card/index.js';
 	import * as AlertDialog from '#lib/components/ui/alert-dialog/index.js';
 	import OfflineAction from '#lib/components/offline-action.svelte';
+	import { clearAccountClientState } from '#lib/client/logout.js';
 	import { sync } from '#lib/client/sync/engine.svelte.js';
 	import { wipeLocalData } from '#lib/client/idb/index.js';
 	import ReauthDialog from '#lib/components/reauth-dialog.svelte';
@@ -37,6 +38,7 @@
 			// Wipe the local replica before the redirect navigates: the active user is still this account here.
 			if (result.type === 'redirect') {
 				await notifications.disable();
+				clearAccountClientState({ disablePush: false });
 				await wipeLocalData();
 			}
 			await update();

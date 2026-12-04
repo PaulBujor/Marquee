@@ -23,7 +23,12 @@ type TrackingClock =
 
 /** The stores a projection writes. All are held by one transaction so a batch commits as a unit. */
 const PROJECTION_STORES = ['tracking', 'episodeWatches', 'mediaLinks'] as const;
-type ProjectionTx = IDBPTransaction<MarqueeDB, typeof PROJECTION_STORES, 'readwrite'>;
+const EVENT_AND_PROJECTION_STORES = ['events', 'tracking', 'episodeWatches', 'mediaLinks'] as const;
+type ProjectionTx = IDBPTransaction<
+	MarqueeDB,
+	typeof PROJECTION_STORES | typeof EVENT_AND_PROJECTION_STORES,
+	'readwrite'
+>;
 
 async function upsertTracking(
 	tx: ProjectionTx,
@@ -199,6 +204,20 @@ export async function applyEventsToIdb(events: EventEnvelope[]): Promise<void> {
 	const db = await openDb();
 	const tx = db.transaction(PROJECTION_STORES, 'readwrite');
 	for (const event of events) await applyEventInTx(tx, event);
+	await tx.done;
+	await deleteLocalMedia(deletedMediaIds(events));
+}
+
+/** Enqueues outbox events and applies their local projections in one atomic transaction. */
+export async function enqueueAndApplyEvents(events: EventEnvelope[]): Promise<void> {
+	if (events.length === 0) return;
+	const db = await openDb();
+	const tx = db.transaction(EVENT_AND_PROJECTION_STORES, 'readwrite');
+	const outbox = tx.objectStore('events');
+	for (const event of events) {
+		await outbox.put({ ...event, synced: 0 });
+		await applyEventInTx(tx, event);
+	}
 	await tx.done;
 	await deleteLocalMedia(deletedMediaIds(events));
 }

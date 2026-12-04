@@ -1,12 +1,19 @@
 import 'fake-indexeddb/auto';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { seedMediaId, type MediaRecord } from '#lib/sync/events.js';
-import { setActiveUser } from '#lib/client/idb/db.js';
+import { openDb, setActiveUser } from '#lib/client/idb/db.js';
 import { putMedia } from '#lib/client/idb/media.js';
 import { getMediaImages, putMediaImages } from '#lib/client/idb/images.js';
-import { IMAGE_SYNC_MAX, runImageSync } from './image-sync';
+import { IMAGE_SYNC_MAX, resetImageSyncCooldowns, runImageSync } from './image-sync';
 
 setActiveUser('image-sync-test');
+
+beforeEach(async () => {
+	resetImageSyncCooldowns();
+	const db = await openDb();
+	await db.clear('media');
+	await db.clear('mediaImages');
+});
 
 function media(externalId: string): MediaRecord {
 	return {
@@ -72,5 +79,41 @@ describe('runImageSync', () => {
 		const { fetchFn } = stub();
 		const result = await runImageSync(fetchFn);
 		expect(result.stored).toBe(IMAGE_SYNC_MAX);
+	});
+
+	it('cools down failing image fetches so subsequent titles are not starved, and refreshes changed paths', async () => {
+		for (let i = 0; i < IMAGE_SYNC_MAX + 1; i++) await putMedia(media(`movie/${2000 + i}`));
+		const deadId = seedMediaId('tmdb', 'movie/2000');
+		const tailId = seedMediaId('tmdb', `movie/${2000 + IMAGE_SYNC_MAX}`);
+		const t0 = 1_000_000;
+
+		const fetchFn = (async (url: string) => {
+			const decoded = decodeURIComponent(url);
+			if (decoded.includes('/p.jpg') || decoded.includes('/b.jpg')) {
+				return new Response(null, { status: 404 });
+			}
+			return new Response(new Blob([new Uint8Array([1, 2])]), { status: 200 });
+		}) as unknown as typeof fetch;
+
+		// First pass cools down the first 12 failing titles.
+		expect(await runImageSync(fetchFn, t0)).toEqual({ stored: 0 });
+		// Update the tail entry to a valid artwork path and re-run within cooldown: it must be reached!
+		await putMedia({
+			...media(`movie/${2000 + IMAGE_SYNC_MAX}`),
+			posterPath: '/ok.jpg',
+			backdropPath: null
+		});
+		expect(await runImageSync(fetchFn, t0 + 1000)).toEqual({ stored: 1 });
+		expect((await getMediaImages(tailId))?.posterPath).toBe('/ok.jpg');
+		expect(await getMediaImages(deadId)).toBeUndefined();
+
+		// When a cached entry gets a new posterPath, image-sync fetches the updated image even while dead titles cool down.
+		await putMedia({
+			...media(`movie/${2000 + IMAGE_SYNC_MAX}`),
+			posterPath: '/ok2.jpg',
+			backdropPath: null
+		});
+		expect(await runImageSync(fetchFn, t0 + 2000)).toEqual({ stored: 1 });
+		expect((await getMediaImages(tailId))?.posterPath).toBe('/ok2.jpg');
 	});
 });

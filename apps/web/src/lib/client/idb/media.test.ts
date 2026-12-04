@@ -732,4 +732,40 @@ describe('media.deleted', () => {
 		expect(await getMedia(CUSTOM_ID)).toBeUndefined();
 		expect(await (await openDb()).get('tracking', CUSTOM_ID)).toMatchObject({ removed: true });
 	});
+
+	it('preserves hydrated version > 0 rows when a version 0 stub arrives via putMedia or putMediaBatch', async () => {
+		const id = tmdbMediaId('movie', 603);
+		await putMedia(
+			record({ id, externalId: 'movie/603', type: 'movie', title: 'Hydrated', version: 3 })
+		);
+
+		await putMedia(
+			record({ id, externalId: 'movie/603', type: 'movie', title: 'Stub', version: 0 })
+		);
+		expect(await getMedia(id)).toMatchObject({ title: 'Hydrated', version: 3 });
+
+		await putMediaBatch([
+			record({ id, externalId: 'movie/603', type: 'movie', title: 'BatchStub', version: 0 })
+		]);
+		expect(await getMedia(id)).toMatchObject({ title: 'Hydrated', version: 3 });
+	});
+
+	it('keeps pendingPush: 1 when clearPendingPush sees a newer editedAt clock', async () => {
+		await putCustomMedia(
+			record({
+				id: CUSTOM_ID,
+				provider: 'local',
+				externalId: null,
+				source: 'custom',
+				type: 'movie',
+				title: 'Local v2'
+			}),
+			2000
+		);
+		await clearPendingPush([{ id: CUSTOM_ID, editedAt: 1000 }]);
+		expect(await getMedia(CUSTOM_ID)).toMatchObject({ pendingPush: 1, editedAt: 2000 });
+
+		await clearPendingPush([{ id: CUSTOM_ID, editedAt: 2000 }]);
+		expect(await getMedia(CUSTOM_ID)).toMatchObject({ pendingPush: 0 });
+	});
 });

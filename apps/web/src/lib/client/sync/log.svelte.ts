@@ -32,6 +32,10 @@ class SyncLog {
 	}
 
 	clear(): void {
+		if (this.#persistTimer) {
+			clearTimeout(this.#persistTimer);
+			this.#persistTimer = null;
+		}
 		this.entries = [];
 		try {
 			sessionStorage?.removeItem(STORAGE_KEY);

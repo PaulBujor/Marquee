@@ -1,6 +1,6 @@
 import { runSync, SyncError, toSyncErrorInfo, type SyncErrorInfo } from './sync';
 import { runMediaSync } from './media-sync';
-import { runImageSync } from './image-sync';
+import { resetImageSyncCooldowns, runImageSync } from './image-sync';
 import { isFullMediaCheckDue, nextFullMediaCheckStamp, shouldRunMediaSync } from './media-gate';
 import { SessionExpiredError } from '#lib/client/session.js';
 import { session } from '#lib/client/session.svelte.js';
@@ -11,6 +11,7 @@ import {
 	setLastSyncAt,
 	getLastFullMediaCheck,
 	setLastFullMediaCheck,
+	getPendingCustomMedia,
 	getReferencedMediaIds,
 	pruneStaleMedia
 } from '#lib/client/idb/index.js';
@@ -54,6 +55,8 @@ class SyncEngine {
 	#interval: ReturnType<typeof setInterval> | null = null;
 	#teardown: Array<() => void> = [];
 	#started = false;
+	/** Bumped across start/stop boundaries so an in-flight cycle for a prior session cannot mutate the next one. */
+	#epoch = 0;
 	/** Epoch ms of the last full media version-diff pass; 0 forces one on the first cycle. */
 	#lastFullMediaCheck = 0;
 	// Independent breakers so a failing channel never stops the others.
@@ -64,9 +67,15 @@ class SyncEngine {
 	start(): void {
 		if (this.#started || typeof window === 'undefined') return;
 		this.#started = true;
+		const epoch = ++this.#epoch;
 
 		this.online = navigator.onLine;
-		void getLastSyncAt().then((at) => (this.lastSyncAt = at));
+		void getLastSyncAt()
+			.then((at) => {
+				if (epoch !== this.#epoch || !this.#started) return;
+				this.lastSyncAt = at;
+			})
+			.catch(() => {});
 		const onVisible = () => {
 			if (document.visibilityState === 'visible') this.requestSync();
 		};
@@ -102,22 +111,33 @@ class SyncEngine {
 		}
 
 		// Load the persisted watermark before the first cycle can run, so a relaunch resumes the
-		// cadence instead of restarting it at 0; the `#started` guard drops it if `stop()` won.
-		void getLastFullMediaCheck().then((at) => {
-			if (!this.#started) return;
-			this.#lastFullMediaCheck = at;
-			this.#interval = setInterval(() => this.requestSync(), INTERVAL_MS);
-			this.requestSync();
-		});
+		// cadence instead of restarting it at 0; the `#epoch` guard drops it if `stop()` won.
+		void getLastFullMediaCheck()
+			.then((at) => {
+				if (epoch !== this.#epoch || !this.#started) return;
+				this.#lastFullMediaCheck = at;
+				this.#interval = setInterval(() => this.requestSync(), INTERVAL_MS);
+				this.requestSync();
+			})
+			.catch(() => {});
 	}
 
 	stop(): void {
+		this.#epoch++;
 		this.#teardown.forEach((off) => off());
 		this.#teardown = [];
 		if (this.#nudgeTimer) clearTimeout(this.#nudgeTimer);
 		if (this.#interval) clearInterval(this.#interval);
 		this.#nudgeTimer = this.#interval = null;
 		this.#started = false;
+		this.#rerun = false;
+		this.#lastFullMediaCheck = 0;
+		this.lastError = null;
+		this.cycleStartedAt = null;
+		this.#events.recordSuccess();
+		this.#media.recordSuccess();
+		this.#images.recordSuccess();
+		resetImageSyncCooldowns();
 	}
 
 	requestSync(): void {
@@ -186,6 +206,8 @@ class SyncEngine {
 			return;
 		}
 		this.#running = true;
+		const epoch = this.#epoch;
+		const stale = () => epoch !== this.#epoch;
 		this.status = 'syncing';
 		const cycleStart = Date.now();
 		this.cycleStartedAt = cycleStart;
@@ -202,6 +224,7 @@ class SyncEngine {
 					shouldRetry: retriableSync,
 					retryDelay: syncRetryDelay
 				});
+				if (stale()) return;
 				if (res === null) {
 					this.status = 'error'; // breaker open — keep the error state, skip the rest
 					syncLog.add('events', 'skipped — circuit open after repeated failures', 'error');
@@ -214,11 +237,12 @@ class SyncEngine {
 				this.lastError = null;
 				const syncedAt = Date.now();
 				this.lastSyncAt = syncedAt;
-				void setLastSyncAt(syncedAt);
+				void setLastSyncAt(syncedAt).catch(() => {});
 				pulled = res.pulled;
 				pushed = res.pushed;
 				if (pulled > 0) changed = true;
 			} catch (err) {
+				if (stale()) return;
 				if (err instanceof SessionExpiredError) {
 					session.expire('sync');
 					syncLog.add('events', 'session expired — sync paused', 'warn');
@@ -240,10 +264,13 @@ class SyncEngine {
 				return; // events are the base — don't run media/images on top of a failed event sync
 			}
 
-			// Media channel — gated on the event channel's watermark; see `media-gate.ts` for why.
+			// Media channel — gated on the event channel's watermark or pending local custom edits.
 			const cycleNow = Date.now();
+			const hasPendingCustom = (await getPendingCustomMedia(1)).length > 0;
+			if (stale()) return;
 			const dueForFullCheck = isFullMediaCheckDue(this.#lastFullMediaCheck, cycleNow);
-			const runMedia = shouldRunMediaSync(pulled, this.#lastFullMediaCheck, cycleNow);
+			const runMedia =
+				hasPendingCustom || shouldRunMediaSync(pulled, this.#lastFullMediaCheck, cycleNow);
 			if (!runMedia) syncLog.add('media', 'skipped — nothing new to ask about');
 			if (runMedia) {
 				// Also surfaces in the sync indicator; same shape as the event channel: a breaker-open
@@ -251,9 +278,12 @@ class SyncEngine {
 				try {
 					syncLog.add('media', `${dueForFullCheck ? 'full version-diff' : 'light'} pass…`);
 					const startedAt = Date.now();
-					const mediaRes = await this.#runChannel(this.#media, () =>
-						runMediaSync({ fullCheck: dueForFullCheck })
+					const mediaRes = await this.#runChannel(
+						this.#media,
+						() => runMediaSync({ fullCheck: dueForFullCheck }),
+						{ shouldRetry: retriableSync, retryDelay: syncRetryDelay }
 					);
+					if (stale()) return;
 					if (mediaRes === null) {
 						this.status = 'error';
 						syncLog.add('media', 'skipped — circuit open after repeated failures', 'error');
@@ -271,10 +301,11 @@ class SyncEngine {
 					);
 					if (nextCheck !== this.#lastFullMediaCheck) {
 						this.#lastFullMediaCheck = nextCheck;
-						void setLastFullMediaCheck(nextCheck);
+						void setLastFullMediaCheck(nextCheck).catch(() => {});
 					}
 					if (mediaRes.applied > 0 || mediaRes.pushed > 0) changed = true;
 				} catch (err) {
+					if (stale()) return;
 					if (err instanceof SessionExpiredError) {
 						session.expire('media-sync');
 						syncLog.add('media', 'session expired — sync paused', 'warn');
@@ -299,13 +330,19 @@ class SyncEngine {
 			try {
 				syncLog.add('images', 'caching posters…');
 				const startedAt = Date.now();
-				const res = await this.#runChannel(this.#images, () => runImageSync());
+				const res = await this.#runChannel(this.#images, () => runImageSync(), {
+					shouldRetry: retriableSync,
+					retryDelay: syncRetryDelay
+				});
+				if (stale()) return;
 				if (res && res.stored > 0) changed = true;
 				syncLog.add('images', `stored ${res?.stored ?? 0} in ${Date.now() - startedAt}ms`);
 			} catch (err) {
+				if (stale()) return;
 				if (err instanceof SessionExpiredError) {
 					session.expire('image-sync');
 					syncLog.add('images', 'session expired — sync paused', 'warn');
+					this.status = 'signed-out';
 					return;
 				}
 				syncLog.add('images', `failed — ${String(err)}`, 'warn');
@@ -317,7 +354,9 @@ class SyncEngine {
 			if (pushed > 0 || pulled > 0) {
 				try {
 					const keepIds = new Set(await getReferencedMediaIds());
+					if (stale()) return;
 					await pruneStaleMedia(keepIds);
+					if (stale()) return;
 					await pruneMediaImages(keepIds);
 					syncLog.add('cache', `swept, keeping ${keepIds.size} titles`);
 				} catch (err) {
@@ -326,15 +365,18 @@ class SyncEngine {
 				}
 			}
 
+			if (stale()) return;
 			if (changed) this.revision++;
 			this.status = 'idle';
 		} finally {
 			syncLog.add('cycle', `finished (${this.status}) in ${Date.now() - cycleStart}ms`);
 			this.cycleStartedAt = null;
 			this.#running = false;
-			if (this.#rerun) {
+			if (this.#rerun && !stale()) {
 				this.#rerun = false;
 				this.requestSync();
+			} else {
+				this.#rerun = false;
 			}
 		}
 	}

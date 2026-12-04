@@ -1,6 +1,5 @@
-import { enqueueEvent, enqueueEvents } from './outbox';
-import { applyEventToIdb, applyEventsToIdb } from './state';
 import { getDeviceId } from './meta';
+import { enqueueAndApplyEvents } from './state';
 import { createEvent, type EventPayloadMap, type SyncEventType } from '#lib/sync/events.js';
 
 export { openDb, setActiveUser, wipeLocalData } from './db';
@@ -38,6 +37,7 @@ export {
 export {
 	applyEventToIdb,
 	applyEventsToIdb,
+	enqueueAndApplyEvents,
 	getTracking,
 	getTrackingByMediaId,
 	getMediaLink,
@@ -88,8 +88,7 @@ export async function recordEvent<T extends SyncEventType>(
 ): Promise<void> {
 	const deviceId = await getDeviceId();
 	const event = createEvent(type, entityId, payload, deviceId);
-	await enqueueEvent(event);
-	await applyEventToIdb(event);
+	await enqueueAndApplyEvents([event]);
 }
 
 /** `clock` is only for replaying an event that happened earlier; omit it to stamp now. */
@@ -102,11 +101,10 @@ export type EventSpec = {
 	};
 }[SyncEventType];
 
-/** One transaction per phase — 250 episodes through `recordEvent` is 500 sequential round trips. */
+/** One transaction per batch — keeps outbox writes and local projections atomic. */
 export async function recordEvents(specs: EventSpec[]): Promise<void> {
 	if (specs.length === 0) return;
 	const deviceId = await getDeviceId();
 	const events = specs.map((s) => createEvent(s.type, s.entityId, s.payload, deviceId, s.clock));
-	await enqueueEvents(events);
-	await applyEventsToIdb(events);
+	await enqueueAndApplyEvents(events);
 }

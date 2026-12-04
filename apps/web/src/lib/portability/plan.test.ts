@@ -271,4 +271,28 @@ describe('planImport', () => {
 		expect(plan.events.every((e) => e.deviceId === DEVICE)).toBe(true);
 		expect(new Set(plan.events.map((e) => e.id)).size).toBe(plan.events.length);
 	});
+
+	it('remints a non-v4 custom mediaId to a fresh UUIDv4', () => {
+		const nonV4 = '550e8400-e29b-51d4-a716-446655440000';
+		const plan = planImport(
+			doc([
+				title({
+					mediaId: nonV4,
+					provider: 'local',
+					externalId: null,
+					source: 'custom',
+					type: 'movie',
+					title: 'Custom Film'
+				})
+			]),
+			DEVICE
+		);
+
+		expect(plan.media).toHaveLength(1);
+		expect(plan.media[0].id).not.toBe(nonV4);
+		expect(plan.media[0].id).toMatch(
+			/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+		);
+		expect(plan.events[0].entityId).toBe(plan.media[0].id);
+	});
 });

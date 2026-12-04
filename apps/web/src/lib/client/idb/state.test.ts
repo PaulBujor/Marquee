@@ -10,12 +10,14 @@ import { openDb, setActiveUser } from './db';
 import {
 	applyEventToIdb,
 	applyEventsToIdb,
+	enqueueAndApplyEvents,
 	getAllEpisodeWatches,
 	getEpisodeWatches,
 	getMediaLink,
 	getTracking,
 	getTrackingByMediaId
 } from './state';
+import { getAllEvents } from './outbox';
 
 setActiveUser('test-user'); // the store is namespaced per user; scope it before opening
 
@@ -390,5 +392,29 @@ describe('getAllEpisodeWatches', () => {
 		expect(mine).toHaveLength(3);
 		expect(mine.filter((w) => w.mediaId === first)).toHaveLength(1);
 		expect(mine.find((w) => w.season === 2 && w.episode === 6)?.watched).toBe(false);
+	});
+});
+
+describe('enqueueAndApplyEvents', () => {
+	it('writes outbox events and projections in a single transaction', async () => {
+		const mid = newMid();
+		const event = ev('tracking.added', mid, { status: 'watching' }, 500);
+
+		const db = await openDb();
+		const original = db.transaction.bind(db);
+		let opened = 0;
+		(db as unknown as { transaction: unknown }).transaction = (...args: unknown[]) => {
+			opened += 1;
+			return (original as (...a: unknown[]) => unknown)(...args);
+		};
+		try {
+			await enqueueAndApplyEvents([event]);
+		} finally {
+			(db as unknown as { transaction: unknown }).transaction = original;
+		}
+
+		expect(opened).toBe(1);
+		expect((await getAllEvents()).some((e) => e.id === event.id)).toBe(true);
+		expect(await getTrackingByMediaId(mid)).toMatchObject({ status: 'watching' });
 	});
 });

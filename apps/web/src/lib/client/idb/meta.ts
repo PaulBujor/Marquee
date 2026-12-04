@@ -12,11 +12,15 @@ async function setMeta<K extends MetaKey>(key: K, value: MetaValues[K]): Promise
 }
 
 export async function getDeviceId(): Promise<string> {
-	let id = await getMeta('deviceId');
+	const db = await openDb();
+	const tx = db.transaction('meta', 'readwrite');
+	const row = await tx.store.get('deviceId');
+	let id = row?.value as string | undefined;
 	if (!id) {
 		id = crypto.randomUUID();
-		await setMeta('deviceId', id);
+		await tx.store.put({ key: 'deviceId', value: id });
 	}
+	await tx.done;
 	return id;
 }
 
@@ -64,9 +68,13 @@ export async function getRecentSearches(): Promise<string[]> {
 export async function addRecentSearch(query: string): Promise<string[]> {
 	const q = query.trim();
 	if (!q) return getRecentSearches();
-	const existing = await getRecentSearches();
+	const db = await openDb();
+	const tx = db.transaction('meta', 'readwrite');
+	const row = await tx.store.get('recentSearches');
+	const existing = (row?.value as string[] | undefined) ?? [];
 	const next = [q, ...existing.filter((s) => s !== q)].slice(0, RECENT_SEARCHES_LIMIT);
-	await setMeta('recentSearches', next);
+	await tx.store.put({ key: 'recentSearches', value: next });
+	await tx.done;
 	return next;
 }
 

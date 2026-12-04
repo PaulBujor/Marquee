@@ -49,6 +49,10 @@ async function writeMedia(
 		await tx.done;
 		return;
 	}
+	if (opts.respectPending && record.version === 0 && existing && existing.version > 0) {
+		await tx.done;
+		return;
+	}
 	await mediaStore.put({
 		// Carry the backup fields forward: an unrelated write must not drop the edit clock a later
 		// push compares against.
@@ -99,7 +103,14 @@ export async function putMediaBatch(records: MediaRecord[]): Promise<void> {
 
 	for (const record of records) {
 		const { seasons, episodes, credits, ...scalars } = record;
-		await mediaStore.put({ ...scalars, updatedAt: now });
+		const existing = await mediaStore.get(record.id);
+		if (existing?.source === 'custom' && existing.pendingPush === 1) continue;
+		if (record.version === 0 && existing && existing.version > 0) continue;
+		await mediaStore.put({
+			...(existing ? { pendingPush: existing.pendingPush, editedAt: existing.editedAt } : {}),
+			...scalars,
+			updatedAt: now
+		});
 		if (seasons) {
 			for (const key of await seasonStore.index('by_media').getAllKeys(record.id)) {
 				await seasonStore.delete(key);
@@ -355,14 +366,26 @@ export async function putCustomMedia(
 	await writeMedia(record, { respectPending: false, pending: { editedAt } });
 }
 
-export async function clearPendingPush(ids: string[]): Promise<void> {
-	if (ids.length === 0) return;
+export async function clearPendingPush(
+	entries: readonly (string | { id: string; editedAt?: number })[]
+): Promise<void> {
+	if (entries.length === 0) return;
 	const db = await openDb();
 	const tx = db.transaction('media', 'readwrite');
 	const store = tx.objectStore('media');
-	for (const id of ids) {
+	for (const entry of entries) {
+		const id = typeof entry === 'string' ? entry : entry.id;
+		const pushedEditedAt = typeof entry === 'string' ? undefined : entry.editedAt;
 		const row = await store.get(id);
-		if (row?.pendingPush === 1) await store.put({ ...row, pendingPush: 0 });
+		if (row?.pendingPush !== 1) continue;
+		if (
+			pushedEditedAt !== undefined &&
+			row.editedAt !== undefined &&
+			row.editedAt > pushedEditedAt
+		) {
+			continue;
+		}
+		await store.put({ ...row, pendingPush: 0 });
 	}
 	await tx.done;
 }

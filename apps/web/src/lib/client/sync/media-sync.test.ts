@@ -16,6 +16,7 @@ import {
 	putMedia
 } from '#lib/client/idb/media.js';
 import { reportClientError } from '#lib/client/report-error.js';
+import { SyncError } from './sync';
 import {
 	MEDIA_SYNC_MAX,
 	type MediaSyncRequest,
@@ -427,6 +428,20 @@ describe('runMediaSync', () => {
 			expect(haveIdsSent(sent)).toEqual(new Set(externalIds.map((e) => seedMediaId('tmdb', e))));
 			expect(sent.flatMap((req) => req.have).every((h) => h.version === 0)).toBe(true);
 			expect(result.truncated).toBe(false);
+		});
+	});
+
+	it('throws SyncError with retryAfterMs on 429', async () => {
+		await track('movie/429');
+		const fetchFn = (async () =>
+			new Response(null, {
+				status: 429,
+				headers: { 'Retry-After': '15' }
+			})) as unknown as typeof fetch;
+		await expect(runMediaSync({ fullCheck: true }, fetchFn)).rejects.toBeInstanceOf(SyncError);
+		await expect(runMediaSync({ fullCheck: true }, fetchFn)).rejects.toMatchObject({
+			status: 429,
+			retryAfterMs: 15_000
 		});
 	});
 });

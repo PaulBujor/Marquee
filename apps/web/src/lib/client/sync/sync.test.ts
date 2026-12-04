@@ -6,7 +6,7 @@ import { enqueueEvent, getAllEvents, getUnsynced } from '#lib/client/idb/outbox.
 import { getTracking } from '#lib/client/idb/state.js';
 import { getCursor } from '#lib/client/idb/meta.js';
 import type { SyncRequest, SyncResponse } from '#lib/sync/protocol.js';
-import { parseRetryAfter, runSync, SyncError, toSyncErrorInfo } from './sync';
+import { MAX_SYNC_ITERATIONS, parseRetryAfter, runSync, SyncError, toSyncErrorInfo } from './sync';
 
 setActiveUser('sync-test-user');
 const DEVICE = '11111111-1111-1111-1111-111111111111';
@@ -106,6 +106,26 @@ describe('runSync', () => {
 				headers: { 'Retry-After': '30' }
 			})) as unknown as typeof fetch;
 		await expect(runSync(fetchFn)).rejects.toMatchObject({ status: 429, retryAfterMs: 30_000 });
+	});
+
+	it('stops after MAX_SYNC_ITERATIONS even if the server keeps reporting hasMore', async () => {
+		let calls = 0;
+		const fetchFn = (async () => {
+			calls += 1;
+			return new Response(
+				JSON.stringify({
+					cursor: calls,
+					events: [pulled(`agg-cap-${calls}`, calls, 3000 + calls)],
+					applied: [],
+					hasMore: true
+				}),
+				{ status: 200, headers: { 'content-type': 'application/json' } }
+			);
+		}) as unknown as typeof fetch;
+
+		const result = await runSync(fetchFn);
+		expect(calls).toBe(MAX_SYNC_ITERATIONS);
+		expect(result.pulled).toBe(MAX_SYNC_ITERATIONS);
 	});
 });
 
