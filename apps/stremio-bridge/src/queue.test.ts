@@ -153,8 +153,10 @@ describe('deliver', () => {
 
 		for (const body of [
 			inboundBody({ handle, id: 'yt:abc' }),
+			inboundBody({ handle, type: 'anime' as never }),
 			inboundBody({ handle, action: 'played' as never }),
 			inboundBody({ handle, videoIds: 'tt1:1:1' as never }),
+			inboundBody({ handle, videoIds: [123 as never] }),
 			{ ...inboundBody({ handle }), handle: 123 as never },
 			null,
 			undefined
@@ -322,11 +324,11 @@ describe('deliver', () => {
 		expect(await deliver(bindings, inboundBody({ handle }))).toBe('ack');
 	});
 
-	it('treats a body it cannot read as a success, not as a failure to repeat', async () => {
+	it('retries a 200 response whose body is not JSON instead of dropping the intent', async () => {
 		marquee.answers(() => new Response('not json', { status: 200 }));
 		const { handle, bindings } = await paired();
 
-		expect(await deliver(bindings, inboundBody({ handle }))).toBe('ack');
+		expect(await deliver(bindings, inboundBody({ handle }))).toBe('retry');
 	});
 
 	// The chunks are independent, so a refusal of one must not discard the rest — and the count

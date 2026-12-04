@@ -529,8 +529,8 @@ describe('adding a title only Marquee has', () => {
 	});
 });
 
-// The #366 starvation: a title the catalogue will never carry was looked up on every pass, so ten of
-// them spent the whole look-up ceiling and every create behind them waited for ever. A 404 is an
+// A title the catalogue will never carry used to be looked up on every pass, so ten of them spent
+// the whole look-up ceiling and every create behind them waited for ever. A 404 is an answered
 // answered question, so it is remembered — and an outage, which answered nothing, is not.
 describe('a title the catalogue does not carry', () => {
 	it('remembers the answer instead of asking again on the next pass', async () => {

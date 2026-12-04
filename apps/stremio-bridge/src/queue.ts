@@ -66,10 +66,12 @@ export async function deliver(env: Env, body: InboundMessage | null | undefined)
 		!body ||
 		typeof body.handle !== 'string' ||
 		!isHandle(body.handle) ||
+		(body.type !== 'movie' && body.type !== 'show') ||
 		!isImdbId(body.id) ||
 		!isAddonAction(body.action) ||
 		// Checked here so a malformed list is a dropped message rather than a throw inside toIntent.
-		!Array.isArray(body.videoIds)
+		!Array.isArray(body.videoIds) ||
+		!body.videoIds.every((id) => typeof id === 'string')
 	) {
 		console.warn('[queue] malformed message, dropping');
 		return 'ack';
@@ -199,6 +201,12 @@ async function post(
 			`[queue] ${shortHandle(body.handle)} ${body.id} Marquee answered ${response.status}${trace(response)}`
 		);
 		return 'permanent';
+	}
+	if (result === null) {
+		console.warn(
+			`[queue] ${shortHandle(body.handle)} ${body.id} Marquee did not answer with JSON${trace(response)}, retrying`
+		);
+		return 'retry';
 	}
 
 	const failure = result?.failed?.[0];

@@ -8,6 +8,7 @@
  * cannot be bundled for Workers. Node resolves its `main` entry instead, which is exactly why the
  * library's own tests passed while the Worker failed to start.
  */
+import pako from 'pako';
 import library from 'stremio-watched-bitfield';
 import { describe, expect, it } from 'vitest';
 import { decode, encode, headerOf } from './watched-field';
@@ -64,7 +65,12 @@ describe('byte-crossing both ways with the reference implementation', () => {
 
 			it(`writes a ${count}-video field holding "${name}" the library reads back`, () => {
 				const field = encode(keys, watched);
-				expect(libraryRead(field, keys)).toEqual(count === 0 ? [] : watched);
+				if (count === 0) {
+					expect(field).toBe('');
+					return;
+				}
+
+				expect(libraryRead(field, keys)).toEqual(watched);
 			});
 		}
 	}
@@ -134,5 +140,27 @@ describe('the field envelope', () => {
 			length: 9
 		});
 		expect(headerOf('tt0133093:1')).toBeNull();
+	});
+
+	it('rejects empty, negative, hex, or zero lengths in headerOf', () => {
+		for (const bad of ['tt1::abc', 'tt1:-1:abc', 'tt1:0x4:abc', 'tt1:0:abc']) {
+			expect(headerOf(bad)).toBeNull();
+		}
+	});
+
+	it('rejects truncated deflate output instead of reading bits as unwatched', () => {
+		// Header claims 16 videos (needs 2 bytes), deflate stream only produces 1 byte.
+		const oneByte = btoa(String.fromCharCode(...pako.deflate(new Uint8Array([0xff]))));
+		expect(decode(`tt0133093:1:1:16:${oneByte}`, universe(16))).toBeNull();
+	});
+
+	it('rejects decompression-bomb payloads exceeding expected bitfield size', () => {
+		const huge = new Uint8Array(64_000);
+		const bomb = btoa(String.fromCharCode(...pako.deflate(huge)));
+		expect(decode(`tt0133093:1:1:1:${bomb}`, universe(4))).toBeNull();
+	});
+
+	it('returns empty string for encode([], []) instead of undefined:0:...', () => {
+		expect(encode([], [])).toBe('');
 	});
 });

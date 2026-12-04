@@ -57,6 +57,8 @@ async function checkMarquee(marquee: Fetcher, token: string): Promise<string | n
 	let response: Response;
 	try {
 		response = await marquee.fetch(`${MARQUEE_INTERNAL}/api/v1/library?limit=1`, {
+			redirect: 'manual',
+			signal: AbortSignal.timeout(10_000),
 			headers: { authorization: `Bearer ${token}` }
 		});
 	} catch {
@@ -125,7 +127,9 @@ const HEADERS: Record<string, string> = {
 	// The handle in the URL is a credential, so neither page belongs in a cache or a Referer.
 	'cache-control': 'no-store',
 	'referrer-policy': 'no-referrer',
+	'x-content-type-options': 'nosniff',
 	'x-frame-options': 'DENY',
+	'strict-transport-security': 'max-age=63072000; includeSubDomains',
 	// Every value on these pages is either ours or escaped, so the CSP is the second fence.
 	'content-security-policy':
 		"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
@@ -242,22 +246,23 @@ ${bridge}`;
 }
 
 export function renderResult(host: string, handle: string, options: { unpaired?: boolean } = {}) {
+	const safeHandle = escapeHtml(handle);
+
 	if (options.unpaired) {
 		return page(
 			'Disconnected',
 			`<p>This bridge no longer holds your Marquee token or your Stremio auth key. Remove the
  addon from Stremio to stop it being called.</p>
-<a class="button" href="/configure/${handle}">Pair it again</a>`
+<a class="button" href="/configure/${safeHandle}">Pair it again</a>`
 		);
 	}
 
 	const safeHost = escapeHtml(host);
-	const safeHandle = escapeHtml(handle);
 
 	return page(
 		'Connected',
-		`<p>Add the addon to Stremio. Actions you take there are recorded by this bridge; applying
- them to your Marquee library is the next step.</p>
+		`<p>Add the addon to Stremio. Actions you take there sync to your Marquee library
+ automatically.</p>
 <a class="button" href="stremio://${safeHost}/${safeHandle}/manifest.json">Install in Stremio</a>
 <p class="hint">Or paste this manifest URL into Stremio's addon search:</p>
 <code>https://${safeHost}/${safeHandle}/manifest.json</code>

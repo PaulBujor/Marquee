@@ -29,7 +29,12 @@ import { readRoomStatus } from './room-status';
 export { HandleRoom } from './handle-room';
 
 /** The addon client is a browser page, so every response needs CORS — preflight included. */
+const SECURITY_HEADERS: Record<string, string> = {
+	'x-content-type-options': 'nosniff'
+};
+
 const CORS: Record<string, string> = {
+	...SECURITY_HEADERS,
 	'access-control-allow-origin': '*',
 	'access-control-allow-headers': '*',
 	'access-control-allow-methods': 'GET, POST, OPTIONS'
@@ -51,20 +56,28 @@ const json = (body: unknown, status = 200, headers: Record<string, string> = {})
 	});
 
 const redirect = (location: string) =>
-	new Response(null, { status: 302, headers: { ...CORS, location } });
+	new Response(null, {
+		status: 302,
+		headers: { ...SECURITY_HEADERS, 'cache-control': 'no-store', location }
+	});
 
 export default {
 	async fetch(request: Request, env: Env): Promise<Response> {
 		const url = new URL(request.url);
 
 		if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
-		if (url.pathname === '/healthz') return health(env);
+		if (url.pathname === '/healthz') {
+			if (request.method !== 'GET' && request.method !== 'HEAD')
+				return methodNotAllowed('GET, HEAD, OPTIONS');
+			return health(env, request.method === 'HEAD');
+		}
 
 		const segments = url.pathname.split('/').filter(Boolean);
 
 		// Pairing starts by minting a handle into the URL. Nothing is stored until both
 		// credentials check out, so a visit costs a KV write only when it succeeds.
 		if (segments.length === 0 || (segments.length === 1 && segments[0] === 'configure')) {
+			if (request.method !== 'GET') return methodNotAllowed('GET, OPTIONS');
 			return redirect(`/configure/${newHandle()}`);
 		}
 
@@ -85,8 +98,10 @@ export default {
 
 		// A pure function of the handle, so it can be cached — private, because the id embeds the
 		// handle and the client refetches it constantly.
-		if (resource === 'manifest.json' && rest.length === 0)
+		if (resource === 'manifest.json' && rest.length === 0) {
+			if (request.method !== 'GET') return methodNotAllowed('GET, OPTIONS');
 			return json(manifest(handle), 200, { 'cache-control': 'private, max-age=300' });
+		}
 
 		// What the last pass planned or applied. Handle-keyed like the rest of this surface, and never
 		// cached, because it changes on every pass.
@@ -109,13 +124,38 @@ export default {
 } satisfies ExportedHandler<Env, InboundMessage>;
 
 /** Exercises the binding, like `apps/web`'s probe exercises D1: a broken KV must not read healthy. */
-async function health(env: Env): Promise<Response> {
+async function health(env: Env, headOnly = false): Promise<Response> {
+	const headers = {
+		...SECURITY_HEADERS,
+		'content-type': 'application/json; charset=utf-8',
+		'cache-control': 'no-store'
+	};
 	try {
 		await env.BRIDGES.get('handle:healthz');
-		return Response.json({ status: 'ok' });
+		return new Response(headOnly ? null : JSON.stringify({ status: 'ok' }), {
+			status: 200,
+			headers
+		});
 	} catch {
-		return Response.json({ status: 'unavailable' }, { status: 503 });
+		return new Response(headOnly ? null : JSON.stringify({ status: 'unavailable' }), {
+			status: 503,
+			headers
+		});
 	}
+}
+
+async function tokensMatch(a: string, b: string): Promise<boolean> {
+	const encoder = new TextEncoder();
+	const [hashA, hashB] = await Promise.all([
+		crypto.subtle.digest('SHA-256', encoder.encode(a)),
+		crypto.subtle.digest('SHA-256', encoder.encode(b))
+	]);
+	const bytesA = new Uint8Array(hashA);
+	const bytesB = new Uint8Array(hashB);
+	let diff = 0;
+	for (let index = 0; index < bytesA.length; index += 1)
+		diff |= (bytesA[index] ?? 0) ^ (bytesB[index] ?? 0);
+	return diff === 0;
 }
 
 async function configure(request: Request, env: Env, url: URL, handle: string): Promise<Response> {
@@ -125,6 +165,16 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 
 	if (request.method === 'GET') return renderForm(handle, state);
 	if (request.method !== 'POST') return methodNotAllowed('GET, POST, OPTIONS');
+
+	const origin = request.headers.get('origin');
+	const fetchSite = request.headers.get('sec-fetch-site');
+	if (
+		origin !== null
+			? origin !== url.origin
+			: fetchSite !== null && fetchSite !== 'same-origin' && fetchSite !== 'none'
+	) {
+		return new Response('Forbidden', { status: 403, headers: SECURITY_HEADERS });
+	}
 
 	const form = await request.formData().catch(() => null);
 	// Only a text field is a credential: `String(filePart)` would send "[object File]" upstream
@@ -148,7 +198,7 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 
 	// A handle is a capability to *use* a bridge, not to take it over: repointing one requires
 	// the token it is already paired with. Changing account means starting a new bridge.
-	if (existing && marqueeToken !== existing.marqueeToken)
+	if (existing && !(await tokensMatch(marqueeToken, existing.marqueeToken)))
 		return renderForm(handle, {
 			...state,
 			status: 409,

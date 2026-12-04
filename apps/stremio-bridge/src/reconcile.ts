@@ -8,6 +8,7 @@
  * delete every field it left out, so a put is always the item as it was read.
  */
 import { isImdbId, type MediaType } from './addon';
+import { coordinateOf } from './intent';
 import type { LibraryCommand } from './marquee';
 import { decode, encode, headerOf } from './watched-field';
 
@@ -347,7 +348,7 @@ function listing(item: StremioItem, type: MediaType, watched: string[]): Library
 	}
 
 	const episodes = watched
-		.map((key) => episodeOf(item._id, key))
+		.map((key) => coordinateOf(item._id, key))
 		.filter((coordinate) => coordinate !== null)
 		.map((coordinate) => ({ ...coordinate, watched: true }));
 
@@ -402,18 +403,4 @@ export function agrees(a: SnapshotItem, b: SnapshotItem): boolean {
 	const setB = new Set(b.watched);
 	if (setA.size !== setB.size) return false;
 	return [...setB].every((key) => setA.has(key));
-}
-
-/** `tt…:2:5` → the coordinate Marquee's command vocabulary speaks. Anything else names no episode. */
-function episodeOf(id: string, key: string): { season: number; episode: number } | null {
-	if (!key.startsWith(`${id}:`)) return null;
-
-	const [season, episode, ...extra] = key.slice(id.length + 1).split(':');
-	if (extra.length > 0 || season === undefined || episode === undefined) return null;
-	// Digits only: `Number('')` is 0 and `Number('0x2')` is 2, so coercion alone accepts both.
-	if (!/^\d+$/.test(season) || !/^\d+$/.test(episode)) return null;
-
-	const coordinate = { season: Number(season), episode: Number(episode) };
-	// Season 0 is TMDB's Specials, so only the episode within a season is 1-based.
-	return coordinate.episode < 1 ? null : coordinate;
 }

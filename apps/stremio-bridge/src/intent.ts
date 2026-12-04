@@ -85,7 +85,10 @@ function episodesOf(event: LibraryEvent): EpisodeIntent[] {
 }
 
 /** `tt123:2:5` → `{ season: 2, episode: 5 }`. Anything else names no episode we can act on. */
-function coordinateOf(id: string, videoId: string): { season: number; episode: number } | null {
+export function coordinateOf(
+	id: string,
+	videoId: string
+): { season: number; episode: number } | null {
 	// Checked rather than assumed: the ingress filters, but a queue body is typed, not validated,
 	// and slicing a foreign id by `id.length` can land on a plausible pair (id `tt1`, videoId
 	// `tt192:5` → `2:5`).

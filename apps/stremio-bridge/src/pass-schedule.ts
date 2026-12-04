@@ -173,6 +173,9 @@ export function redactError(error: string | null): string | null {
 	return error
 		.replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[url]')
 		.replace(/\b(Bearer|Basic)\s+\S+/gi, '[credential]')
+		.replace(/\b(?:mqr|sbr)_[A-Za-z0-9_-]+/g, '[token]')
+		.replace(/"authKey"\s*:\s*"[^"]*"/gi, '"authKey":"[credential]"')
+		.replace(/\bauthKey=\S+/gi, 'authKey=[credential]')
 		.slice(0, MAX_ERROR_LENGTH);
 }
 
