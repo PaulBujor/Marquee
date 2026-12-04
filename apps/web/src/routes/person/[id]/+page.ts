@@ -1,4 +1,6 @@
 import { error, isHttpError, redirect } from '@sveltejs/kit';
+import { browser } from '$app/env';
+import { session } from '#lib/client/session.svelte.js';
 import type { PersonCreditsPage } from '#lib/server/tmdb/index.js';
 import type { PageLoad } from './$types';
 
@@ -12,6 +14,7 @@ export const load: PageLoad = async ({ params, fetch, parent }) => {
 
 	try {
 		const res = await fetch(`/api/person/${id}?page=1`);
+		if (res.status === 401 && browser) session.expire('person-load');
 		if (res.status === 404) error(404, 'Not found.');
 		if (!res.ok) return { id, reachable: false as const, initial: null };
 		return { id, reachable: true as const, initial: (await res.json()) as PersonCreditsPage };

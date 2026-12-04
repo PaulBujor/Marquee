@@ -32,9 +32,15 @@
 	let inputEl = $state<HTMLInputElement | null>(null);
 
 	let timer: ReturnType<typeof setTimeout> | null = null;
+	let blurTimer: ReturnType<typeof setTimeout> | null = null;
 	/** Guards against a slow response for an earlier query landing after a newer one. */
 	let latestQuery = '';
 	const listId = `credit-people-${Math.random().toString(36).slice(2, 9)}`;
+
+	$effect(() => () => {
+		if (timer) clearTimeout(timer);
+		if (blurTimer) clearTimeout(blurTimer);
+	});
 
 	function close() {
 		open = false;
@@ -126,13 +132,19 @@
 				bind:value={credit.name}
 				oninput={onInput}
 				onkeydown={onKeydown}
-				onblur={() => setTimeout(close, 120)}
+				onblur={() => {
+					if (blurTimer) clearTimeout(blurTimer);
+					blurTimer = setTimeout(close, 120);
+				}}
 				autocomplete="off"
 				autocapitalize="words"
 				spellcheck="false"
 				role="combobox"
 				aria-expanded={open}
 				aria-controls={listId}
+				aria-activedescendant={open && highlighted >= 0
+					? `${listId}-opt-${highlighted}`
+					: undefined}
 				aria-autocomplete="list"
 				aria-label="Name"
 				placeholder="Name"
@@ -159,29 +171,36 @@
 			class="flex flex-col overflow-hidden rounded-md border border-border bg-popover"
 		>
 			{#each suggestions as person, i (person.tmdbId)}
-				<li role="option" aria-selected={highlighted === i}>
-					<button
-						type="button"
-						class={[
-							'flex w-full items-center gap-2.5 px-2.5 py-2 text-left transition-colors hover:bg-accent',
-							highlighted === i && 'bg-accent'
-						]}
-						onmousedown={(e) => e.preventDefault()}
-						onclick={() => choose(person)}
-					>
-						<PersonAvatar
-							name={person.name}
-							profilePath={person.profilePath}
-							size="w185"
-							class="size-8 shrink-0"
-						/>
-						<span class="flex min-w-0 flex-col">
-							<span class="truncate text-sm">{person.name}</span>
-							{#if subtitle(person)}
-								<span class="truncate text-xs text-muted-foreground">{subtitle(person)}</span>
-							{/if}
-						</span>
-					</button>
+				<li
+					id={`${listId}-opt-${i}`}
+					role="option"
+					aria-selected={highlighted === i}
+					tabindex="-1"
+					class={[
+						'flex w-full cursor-pointer items-center gap-2.5 px-2.5 py-2 text-left transition-colors hover:bg-accent',
+						highlighted === i && 'bg-accent'
+					]}
+					onmousedown={(e) => e.preventDefault()}
+					onclick={() => choose(person)}
+					onkeydown={(e) => {
+						if (e.key === 'Enter' || e.key === ' ') {
+							e.preventDefault();
+							choose(person);
+						}
+					}}
+				>
+					<PersonAvatar
+						name={person.name}
+						profilePath={person.profilePath}
+						size="w185"
+						class="size-8 shrink-0"
+					/>
+					<span class="flex min-w-0 flex-col">
+						<span class="truncate text-sm">{person.name}</span>
+						{#if subtitle(person)}
+							<span class="truncate text-xs text-muted-foreground">{subtitle(person)}</span>
+						{/if}
+					</span>
 				</li>
 			{/each}
 		</ul>

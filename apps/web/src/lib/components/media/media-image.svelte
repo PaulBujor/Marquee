@@ -55,16 +55,20 @@
 		}
 
 		let cancelled = false;
-		getMediaImages(currentId).then((images) => {
-			if (cancelled) return;
-			const blob = currentKind === 'poster' ? images?.poster : images?.backdrop;
-			const key = blob ? `${targetPrefix}${images!.updatedAt}` : null;
-			if (key === loadedKey) return; // same blob already shown — keep the URL, no reload/pop
-			if (loadedUrl) URL.revokeObjectURL(loadedUrl);
-			loadedUrl = blob ? URL.createObjectURL(blob) : null;
-			loadedKey = key;
-			objectUrl = loadedUrl;
-		});
+		getMediaImages(currentId)
+			.then((images) => {
+				if (cancelled) return;
+				const blob = currentKind === 'poster' ? images?.poster : images?.backdrop;
+				const key = blob ? `${targetPrefix}${images!.updatedAt}` : null;
+				if (key === loadedKey) return; // same blob already shown — keep the URL, no reload/pop
+				if (loadedUrl) URL.revokeObjectURL(loadedUrl);
+				loadedUrl = blob ? URL.createObjectURL(blob) : null;
+				loadedKey = key;
+				objectUrl = loadedUrl;
+			})
+			.catch(() => {
+				// Best-effort offline cache lookup; fall back to network/placeholder.
+			});
 
 		return () => {
 			cancelled = true;

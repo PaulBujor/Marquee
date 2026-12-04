@@ -13,7 +13,7 @@ export function navigate(to: string, options?: Parameters<typeof goto>[1]): Prom
 			message: error instanceof Error ? error.message : String(error),
 			stack: error instanceof Error ? error.stack : undefined,
 			source: 'navigate',
-			url: to,
+			url: to.split(/[?#]/, 1)[0],
 			at: Date.now()
 		});
 	});

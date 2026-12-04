@@ -6,6 +6,7 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { sync } from '#lib/client/sync/engine.svelte.js';
+	import { session } from '#lib/client/session.svelte.js';
 	import ReauthDialog from '#lib/components/reauth-dialog.svelte';
 	import KeyRoundIcon from '@lucide/svelte/icons/key-round';
 	import XIcon from '@lucide/svelte/icons/x';
@@ -28,7 +29,7 @@
 	let reauthOpen = $state(false);
 	let reauthRetry = $state<(() => void) | null>(null);
 
-	const supported = browserSupportsWebAuthn();
+	let supported = $state(false);
 	const online = $derived(sync.online);
 	const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
 
@@ -54,6 +55,10 @@
 	async function loadPasskeys() {
 		try {
 			const res = await fetch('/api/passkey');
+			if (res.status === 401) {
+				session.expire('passkey');
+				return;
+			}
 			if (!res.ok) throw new Error(String(res.status));
 			passkeys = ((await res.json()) as { passkeys: PasskeyRow[] }).passkeys;
 			error = null;
@@ -64,13 +69,20 @@
 		}
 	}
 
-	onMount(loadPasskeys);
+	onMount(() => {
+		supported = browserSupportsWebAuthn();
+		void loadPasskeys();
+	});
 
 	async function addPasskey() {
 		busy = true;
 		error = null;
 		try {
 			const optionsRes = await fetch('/api/passkey/register/options', { method: 'POST' });
+			if (optionsRes.status === 401) {
+				session.expire('passkey');
+				return;
+			}
 			if (optionsRes.status === 403) {
 				needsReauth(addPasskey);
 				return;
@@ -94,6 +106,10 @@
 				headers: { 'content-type': 'application/json' },
 				body: JSON.stringify({ response: registration, name })
 			});
+			if (verifyRes.status === 401) {
+				session.expire('passkey');
+				return;
+			}
 			if (!verifyRes.ok) {
 				error =
 					verifyRes.status === 400
@@ -116,7 +132,8 @@
 		try {
 			const res = await fetch(`/api/passkey/${passkey.id}`, { method: 'DELETE' });
 			// 429 is worth surfacing; a 404 just means the list was stale.
-			if (res.status === 403) needsReauth(() => removePasskey(passkey));
+			if (res.status === 401) session.expire('passkey');
+			else if (res.status === 403) needsReauth(() => removePasskey(passkey));
 			else if (res.status === 429) error = failure(res);
 		} catch {
 			// Best-effort — the reload below reflects the real state.
@@ -163,7 +180,7 @@
 								size="icon-sm"
 								class="shrink-0"
 								aria-label="Remove passkey"
-								disabled={busy}
+								disabled={busy || !online}
 								onclick={() => removePasskey(passkey)}
 							>
 								<XIcon class="size-4" />

@@ -48,8 +48,10 @@
 		getEpisodeWatches
 	} from '#lib/client/idb/index.js';
 	import { offlineSeason } from '#lib/client/media/offline-detail.js';
+	import { session } from '#lib/client/session.svelte.js';
 	import { sync } from '#lib/client/sync/engine.svelte.js';
 	import { navigation } from '#lib/state/navigation.svelte.js';
+	import { safeRedirectPath } from '#lib/redirect.js';
 	import CheckIcon from '@lucide/svelte/icons/check';
 	import ChevronDownIcon from '@lucide/svelte/icons/chevron-down';
 	import ChevronLeftIcon from '@lucide/svelte/icons/chevron-left';
@@ -85,7 +87,10 @@
 	const production = $derived(
 		detail.type === 'show' ? productionState(detail.inProduction) : 'unknown'
 	);
-	const today = todayIso();
+	const today = $derived.by(() => {
+		void sync.revision;
+		return todayIso();
+	});
 
 	// `version: 0` marks this snapshot as behind, so the media channel pulls the authoritative row with full seasons/episodes.
 	const mediaRecord = $derived<MediaRecord>({
@@ -301,7 +306,8 @@
 
 	// Each "Similar" link carries the chain's origin in `?from=`, so a cold-opened title still knows where the chain began.
 	const originParam = $derived(page.url.searchParams.get('from'));
-	const origin = $derived(originParam ?? navigation.entryOrigin);
+	const origin = $derived(safeRedirectPath(originParam, navigation.entryOrigin));
+	let seasonSeq = 0;
 
 	function similarHref(type: 'movie' | 'show', id: number): string {
 		const path = resolve('/title/[type]/[id]', { type, id: String(id) });
@@ -312,6 +318,7 @@
 	afterNavigate(({ shallow, type }) => {
 		if (shallow && type === 'goto') return;
 
+		seasonSeq++;
 		showTrailer = false;
 		titleInView = true;
 		preselectedFor = null;
@@ -332,15 +339,19 @@
 
 	async function selectSeason(seasonNumber: number) {
 		if (seasonNumber === selectedSeason) return;
+		const seq = ++seasonSeq;
+		const forMedia = mediaId;
 		selectedSeason = seasonNumber; // highlight immediately; episodes fill in when fetched
 		if (seasonCache[seasonNumber]) return;
 		if (offline) {
+			const episodes = await getEpisodes(forMedia);
+			if (seq !== seasonSeq || forMedia !== mediaId) return;
 			const summary = detail.seasons.find((s) => s.seasonNumber === seasonNumber);
 			seasonCache[seasonNumber] = offlineSeason(
 				seasonNumber,
 				summary?.name ?? `Season ${seasonNumber}`,
 				summary?.overview ?? '',
-				await getEpisodes(mediaId)
+				episodes
 			);
 			return;
 		}
@@ -348,8 +359,16 @@
 		seasonError = false;
 		try {
 			const res = await fetch(`/title/${detail.type}/${detail.tmdbId}/season/${seasonNumber}`);
+			if (seq !== seasonSeq || forMedia !== mediaId) return;
+			if (res.status === 401) {
+				session.expire('title-season');
+				seasonError = true;
+				return;
+			}
 			if (res.ok) {
-				seasonCache[seasonNumber] = await res.json();
+				const loaded = (await res.json()) as SeasonDetail;
+				if (seq !== seasonSeq || forMedia !== mediaId) return;
+				seasonCache[seasonNumber] = loaded;
 			} else {
 				seasonError = true;
 				console.error(
@@ -357,13 +376,14 @@
 				);
 			}
 		} catch (err) {
+			if (seq !== seasonSeq || forMedia !== mediaId) return;
 			seasonError = true;
 			console.error(
 				`selectSeason: failed to load ${detail.type}/${detail.tmdbId} season ${seasonNumber}`,
 				err
 			);
 		} finally {
-			seasonLoading = false;
+			if (seq === seasonSeq && forMedia === mediaId) seasonLoading = false;
 		}
 	}
 

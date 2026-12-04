@@ -3,6 +3,7 @@
 // we only persist the one-time "already asked" flag (localStorage), like the install prompt.
 
 import { getDeviceId } from '#lib/client/idb/index.js';
+import { session } from '#lib/client/session.svelte.js';
 import { deviceLabel, urlBase64ToUint8Array } from './notifications-util';
 
 const ASKED_KEY = 'marquee:notify-asked';
@@ -36,12 +37,22 @@ class NotificationsState {
 
 	#readAsked(): boolean {
 		if (typeof localStorage === 'undefined') return true;
-		return localStorage.getItem(ASKED_KEY) === '1';
+		try {
+			return localStorage.getItem(ASKED_KEY) === '1';
+		} catch {
+			return true;
+		}
 	}
 
 	#markAsked(): void {
 		this.#asked = true;
-		if (typeof localStorage !== 'undefined') localStorage.setItem(ASKED_KEY, '1');
+		if (typeof localStorage !== 'undefined') {
+			try {
+				localStorage.setItem(ASKED_KEY, '1');
+			} catch {
+				// Ignore storage errors when quota/privacy blocks persistence.
+			}
+		}
 	}
 
 	/** Re-read permission + subscription state (e.g. on settings open). */
@@ -91,13 +102,19 @@ class NotificationsState {
 			}
 			const reg = await navigator.serviceWorker.ready;
 			const keyRes = await fetch('/api/push/vapid-key');
+			if (keyRes.status === 401) session.expire('notifications');
 			if (!keyRes.ok) throw new Error(`vapid-key ${keyRes.status}`);
 			const { publicKey } = (await keyRes.json()) as { publicKey: string };
 			const subscription = await reg.pushManager.subscribe({
 				userVisibleOnly: true,
 				applicationServerKey: urlBase64ToUint8Array(publicKey)
 			});
-			await this.#register(subscription);
+			try {
+				await this.#register(subscription);
+			} catch (err) {
+				await subscription.unsubscribe().catch(() => {});
+				throw err;
+			}
 			this.subscribed = true;
 			this.endpoint = subscription.endpoint;
 			return true;
@@ -125,6 +142,7 @@ class NotificationsState {
 				timezone: Intl.DateTimeFormat().resolvedOptions().timeZone
 			})
 		});
+		if (res.status === 401) session.expire('notifications');
 		if (!res.ok) throw new Error(`subscribe ${res.status}`);
 	}
 

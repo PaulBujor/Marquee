@@ -26,7 +26,7 @@ export const handleError: HandleClientError = ({ error, event }) => {
 		message: error instanceof Error ? error.message : String(error),
 		stack: error instanceof Error ? error.stack : undefined,
 		source: event.route?.id ?? event.url.pathname,
-		url: event.url.href,
+		url: event.url.pathname,
 		at: Date.now()
 	});
 	return { message: 'Something went wrong.' };

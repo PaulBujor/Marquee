@@ -49,6 +49,7 @@ export class TrackingState {
 	 * so this needs its own update path — see `updateInProduction`.
 	 */
 	#inProduction = $state<boolean | null>(null);
+	#type = $state<'movie' | 'show'>('movie');
 	/** Per-episode metadata (coords + air dates), loaded from IndexedDB (empty for movies / unsynced). */
 	episodes = $state<DatedEpisode[]>([]);
 	/** Current tracking view (untracked, or status + favorite). */
@@ -79,8 +80,14 @@ export class TrackingState {
 	constructor(mediaId: string, media: MediaRecord | null = null, seasons: SeasonSummary[] = []) {
 		this.mediaId = mediaId;
 		this.#media = media;
+		this.#type = media?.type ?? 'movie';
 		this.#inProduction = media?.inProduction ?? null;
 		this.#seasons = seasons;
+	}
+
+	/** Refresh media type — used by custom media pages where `TrackingState` initializes without a media snapshot. */
+	updateType(type: 'movie' | 'show'): void {
+		this.#type = type;
 	}
 
 	/** Refresh the season summaries — call whenever the page's `detail.seasons` changes. */
@@ -112,7 +119,7 @@ export class TrackingState {
 		// episode/production metadata on hand, so a title that finishes syncing after the user already
 		// marked it watched still ends up correct on the next read, with no further write required.
 		this.view = toTrackingView(row, {
-			type: this.#media?.type ?? 'movie',
+			type: this.#media?.type ?? this.#type,
 			episodes: this.episodes,
 			watched: this.watched,
 			inProduction: this.#inProduction

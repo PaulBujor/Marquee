@@ -5,7 +5,6 @@
 	import { Input } from '#lib/components/ui/input/index.js';
 	import { Textarea } from '#lib/components/ui/textarea/index.js';
 	import CreditRow from './credit-row.svelte';
-	import { reportClientError } from '#lib/client/report-error.js';
 	import type { z } from 'zod';
 	import PlusIcon from '@lucide/svelte/icons/plus';
 	import Trash2Icon from '@lucide/svelte/icons/trash-2';
@@ -135,11 +134,6 @@
 	function reportRefusal(error: z.ZodError<CustomMediaInput>) {
 		const issues = error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`);
 		console.warn('custom-media form: rejected', issues);
-		reportClientError({
-			message: `custom-media form rejected: ${issues.join('; ')}`,
-			source: 'custom-media:validation',
-			at: Date.now()
-		});
 	}
 
 	function addSeason() {

@@ -17,6 +17,8 @@ import { deriveStatus } from './derive-status';
 import { showProgress, type LibraryItem } from './library';
 import { reconcileStatus } from './reconcile';
 import { sync } from '#lib/client/sync/engine.svelte.js';
+import { toast } from 'svelte-sonner';
+import { reportClientError } from '#lib/client/report-error.js';
 
 export class LibraryState {
 	items = $state<LibraryItem[]>([]);
@@ -106,6 +108,14 @@ export class LibraryState {
 			await this.load();
 		} catch (err) {
 			console.error(`markNext: write failed for ${item.mediaId}`, err);
+			toast.error("Couldn't save your progress on this device.");
+			reportClientError({
+				message: err instanceof Error ? err.message : String(err),
+				stack: err instanceof Error ? err.stack : undefined,
+				source: 'library:markNext',
+				at: Date.now(),
+				handled: true
+			});
 		} finally {
 			this.busy = false;
 		}

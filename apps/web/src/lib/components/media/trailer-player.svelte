@@ -8,15 +8,19 @@
 		trailer: { key: string; name: string } | null;
 		playing?: boolean;
 	} = $props();
+
+	const safeKey = $derived(
+		trailer && /^[A-Za-z0-9_-]{11}$/.test(trailer.key) ? encodeURIComponent(trailer.key) : null
+	);
 </script>
 
-{#if trailer}
+{#if trailer && safeKey}
 	<section class="flex flex-col gap-3">
 		<h2 class="text-xs font-bold tracking-widest text-muted-foreground uppercase">Trailer</h2>
 		{#if playing}
 			<div class="aspect-video w-full overflow-hidden rounded-md">
 				<iframe
-					src={`https://www.youtube-nocookie.com/embed/${trailer.key}?autoplay=1`}
+					src={`https://www.youtube-nocookie.com/embed/${safeKey}?autoplay=1`}
 					title={trailer.name}
 					allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
 					allowfullscreen
@@ -31,7 +35,7 @@
 				aria-label={`Play trailer: ${trailer.name}`}
 			>
 				<img
-					src={`https://img.youtube.com/vi/${trailer.key}/hqdefault.jpg`}
+					src={`https://img.youtube.com/vi/${safeKey}/hqdefault.jpg`}
 					alt=""
 					loading="lazy"
 					decoding="async"

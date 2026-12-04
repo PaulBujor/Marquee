@@ -225,20 +225,23 @@
 	}
 
 	let touchStartX = $state<number | null>(null);
+	let touchStartY = $state<number | null>(null);
 	let touchMovedVertically = $state(false);
 
 	function onTouchStart(e: TouchEvent) {
 		if (e.touches.length !== 1) return;
 		touchStartX = e.touches[0].clientX;
+		touchStartY = e.touches[0].clientY;
 		touchMovedVertically = false;
 	}
 
 	function onTouchMove(e: TouchEvent) {
-		if (touchStartX === null || e.touches.length !== 1) return;
-		const dy = Math.abs(e.touches[0].clientY - touchStartX);
+		if (touchStartX === null || touchStartY === null || e.touches.length !== 1) return;
+		const dy = Math.abs(e.touches[0].clientY - touchStartY);
 		if (dy > SWIPE_VERTICAL_ABORT) {
 			touchMovedVertically = true;
 			touchStartX = null;
+			touchStartY = null;
 		}
 	}
 
@@ -246,6 +249,7 @@
 		if (touchStartX === null || touchMovedVertically) return;
 		const dx = touchStartX - e.changedTouches[0].clientX;
 		touchStartX = null;
+		touchStartY = null;
 		if (Math.abs(dx) < SWIPE_THRESHOLD) return;
 		if (dx > 0) {
 			tab = cycleTab(tab, 1);
