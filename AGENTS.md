@@ -4,7 +4,7 @@ Movie & TV tracking PWA. Linear team board (MRQ): https://linear.app/paulbujor/t
 
 ## Repo layout
 
-This is a **pnpm workspace**. `apps/web/` is the SvelteKit app (its own `package.json`, `wrangler.jsonc`, tsconfig and deploy). `apps/stremio-bridge/` holds the Stremio bridge — a separate Worker (`marquee-stremio-bridge`, plus a `preview` env) with its own bindings and its own deploy; nothing under `apps/stremio-bridge/` may be imported by `apps/web/` or vice versa, and the only contract between them is the HTTP API. **The bridge custodies two live credentials**: KV `BRIDGES` maps a handle to the user's Marquee API token and their Stremio `authKey`, both in plaintext, and the handle URL is the only credential on the addon surface — a handle is a capability to *use* a bridge, never to take one over (repointing it requires the token it is already paired with).
+This is a **pnpm workspace**. `apps/web/` is the SvelteKit app (its own `package.json`, `wrangler.jsonc`, tsconfig and deploy). `apps/stremio-bridge/` holds the Stremio bridge — a separate Worker (`marquee-stremio-bridge`, plus a `preview` env) with its own bindings and its own deploy; nothing under `apps/stremio-bridge/` may be imported by `apps/web/` or vice versa, and the only contract between them is the HTTP API. **The bridge custodies two live credentials**: KV `BRIDGES` maps a handle to the user's Marquee API token and their Stremio `authKey`, both in plaintext, and the handle URL is the only credential on the addon surface — a handle is a capability to _use_ a bridge, never to take one over (repointing it requires the token it is already paired with).
 
 **Unless a path says otherwise, every path in this file is relative to `apps/web/`** — `src/…`, `static/…`, `wrangler.jsonc`, `drizzle/…`, `.dev.vars` all live there. Root-level files are the workspace only: `package.json` (scripts delegate via `pnpm --filter @marquee/web …`, so `pnpm dev`/`build`/`test` still work from the root), `pnpm-workspace.yaml`, `pnpm-lock.yaml`, `.github/`, and this file.
 
@@ -39,7 +39,7 @@ Package manager is **pnpm** (pinned via `packageManager` in `package.json`; `cor
 
 Wrangler config (`wrangler.jsonc`) invariants to preserve:
 
-- `compatibility_flags: ["nodejs_compat"]` (required for D1, crypto, nodemailer)
+- Relies on `compatibility_date` (`2026-10-29`) rather than an explicit `compatibility_flags` entry
 - D1 binding named `DB`
 - Deploy target is **Workers Static Assets** (`main` + `assets.directory`), NOT Cloudflare Pages (Pages is being absorbed into Workers; Cron Triggers are Workers-only). Uses `@sveltejs/adapter-cloudflare`, not the deprecated `adapter-cloudflare-workers`.
 
@@ -58,25 +58,25 @@ Wrangler config (`wrangler.jsonc`) invariants to preserve:
 
 ## Commands
 
-| Task                        | Command                                                           |
-| --------------------------- | ----------------------------------------------------------------- |
-| Dev server                  | `pnpm dev`                                                        |
-| Build                       | `pnpm build` (`wrangler types` + vite)                            |
-| Preview (built worker)      | `pnpm preview` (`wrangler dev`)                                   |
-| Deploy (prod)               | `pnpm deploy` (migrate remote D1 + `wrangler deploy`)             |
-| Deploy (preview)            | `pnpm deploy:preview` (migrate + `wrangler deploy --env preview`) |
-| Lint                        | `pnpm lint` (`prettier --check` + eslint)                         |
-| Typecheck                   | `pnpm check` (`wrangler types` + svelte-check)                    |
-| Format                      | `pnpm format`                                                     |
-| Test                        | `pnpm test` (`vitest run`)                                        |
-| Test + coverage             | `pnpm test:coverage` (v8)                                         |
-| Regen worker types          | `pnpm gen` (`wrangler types`)                                     |
-| Drizzle generate migration  | `pnpm db:generate`                                                |
-| Apply migrations (local D1) | `pnpm db:migrate:local`                                           |
-| Apply migrations (remote)   | `pnpm db:migrate:remote`                                          |
-| Drizzle Studio              | `pnpm db:studio`                                                  |
+| Task                        | Command                                                         |
+| --------------------------- | --------------------------------------------------------------- |
+| Dev server                  | `pnpm dev`                                                      |
+| Build                       | `pnpm build` (`wrangler types` + vite)                          |
+| Preview (built worker)      | `pnpm preview` (`wrangler dev`)                                 |
+| Deploy (prod)               | `pnpm deploy` (migrate remote D1 + `wrangler deploy`)           |
+| Deploy (preview)            | `pnpm deploy:preview` (migrate preview D1 + `wrangler preview`) |
+| Lint                        | `pnpm lint` (`prettier --check` + eslint)                       |
+| Typecheck                   | `pnpm check` (`wrangler types` + svelte-check)                  |
+| Format                      | `pnpm format`                                                   |
+| Test                        | `pnpm test` (`vitest run`)                                      |
+| Test + coverage             | `pnpm test:coverage` (v8)                                       |
+| Regen worker types          | `pnpm gen` (`wrangler types`)                                   |
+| Drizzle generate migration  | `pnpm db:generate`                                              |
+| Apply migrations (local D1) | `pnpm db:migrate:local`                                         |
+| Apply migrations (remote)   | `pnpm db:migrate:remote`                                        |
+| Drizzle Studio              | `pnpm db:studio`                                                |
 
-Run `lint → typecheck → build → test` (`pnpm lint && pnpm check && pnpm build && pnpm test`) before pushing — this mirrors CI (`.github/workflows/ci.yml`, Node 22, pnpm; CI runs `test:coverage` and publishes the report). Run `check` on a clean tree — a stale `.svelte-kit/output` / `.svelte-kit/cloudflare` from a prior `build` makes `svelte-check` scan generated worker code and report false errors (CI runs `check` before `build`, so it never hits this).
+Run `lint → typecheck → build → test` (`pnpm lint && pnpm check && pnpm build && pnpm test`) before pushing — this mirrors CI (`.github/workflows/ci.yml`, Node 22, pnpm; CI runs `test:coverage` and publishes the report). CI uses a `changes` job to gate `web` and `stremio-bridge` by modified paths while still reporting both required status checks on `main`, failing open on root workspace/lockfile/workflow edits. For Cloudflare Workers Builds, configure per-Worker **Watch paths** in the Cloudflare Dashboard (not configurable via `wrangler.jsonc`) so deploys also skip unchanged packages: `marquee` (`apps/web/**`, `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`) and `marquee-stremio-bridge` (`apps/stremio-bridge/**`, `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`). Run `check` on a clean tree — a stale `.svelte-kit/output` / `.svelte-kit/cloudflare` from a prior `build` makes `svelte-check` scan generated worker code and report false errors (CI runs `check` before `build`, so it never hits this).
 
 **TypeScript stays on 6.x** (`^6.0.3`). TypeScript 7 (the native "Corsa" rewrite) is verified-blocked: both `svelte-check@4.7.3` and `typescript-eslint@8.64.0` crash on TS7's rewritten compiler API. Revisit once those tools ship TS7 support; do not bump `typescript` past 6 until `pnpm lint && pnpm check` pass with it.
 
