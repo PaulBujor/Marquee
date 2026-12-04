@@ -158,6 +158,32 @@ async function tokensMatch(a: string, b: string): Promise<boolean> {
 	return diff === 0;
 }
 
+async function withinConfigureLimit(request: Request, env: Env): Promise<boolean> {
+	const limiter = env.CONFIGURE_LIMITER as RateLimit | undefined;
+	const key = normalizeIpKey(request);
+	if (!limiter || !key) return true;
+
+	try {
+		return (await limiter.limit({ key })).success;
+	} catch {
+		return true;
+	}
+}
+
+function normalizeIpKey(request: Request): string | null {
+	const ip = request.headers.get('cf-connecting-ip')?.trim();
+	if (!ip) return null;
+	if (!ip.includes(':')) return `ip:${ip}`;
+
+	const [leftPart = '', rightPart] = ip.split('::');
+	const left = leftPart ? leftPart.split(':') : [];
+	const right = rightPart ? rightPart.split(':') : [];
+	const missing = rightPart !== undefined ? Math.max(0, 8 - left.length - right.length) : 0;
+	const full = [...left, ...Array.from({ length: missing }, () => '0'), ...right].slice(0, 8);
+	const prefix = full.slice(0, 4).map((group) => group.padStart(4, '0'));
+	return `ip:${prefix.join(':')}::/64`;
+}
+
 async function configure(request: Request, env: Env, url: URL, handle: string): Promise<Response> {
 	const existing = await readBridge(env.BRIDGES, handle);
 	// A rejected token is the one state the user has to act on, and this page is where they learn it.
@@ -174,6 +200,18 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 			: fetchSite !== null && fetchSite !== 'same-origin' && fetchSite !== 'none'
 	) {
 		return new Response('Forbidden', { status: 403, headers: SECURITY_HEADERS });
+	}
+
+	if (!(await withinConfigureLimit(request, env))) {
+		return new Response('Too many requests', {
+			status: 429,
+			headers: {
+				...SECURITY_HEADERS,
+				'cache-control': 'no-store',
+				'content-type': 'text/plain',
+				'retry-after': '60'
+			}
+		});
 	}
 
 	const form = await request.formData().catch(() => null);

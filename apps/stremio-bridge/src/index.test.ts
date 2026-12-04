@@ -29,14 +29,20 @@ const record = (overrides: Partial<BridgeRecord> = {}): BridgeRecord => ({
  */
 const marquee = fakeFetcher();
 
+const allowAll: RateLimit = {
+	limit: async () => ({ success: true })
+};
+
 const env = (
 	BRIDGES = memoryKv(),
 	INBOUND = fakeQueue().binding,
-	ROOMS = fakeRooms().binding
+	ROOMS = fakeRooms().binding,
+	CONFIGURE_LIMITER: RateLimit = allowAll
 ): Env => ({
 	BRIDGES,
 	INBOUND,
 	HANDLE_ROOM: ROOMS,
+	CONFIGURE_LIMITER,
 	MARQUEE: marquee.fetcher,
 	MARQUEE_API_URL: MARQUEE,
 	STREMIO_API_URL: STREMIO
@@ -217,6 +223,40 @@ describe('routing', () => {
 			body
 		});
 		expect(crossSite.status).toBe(403);
+	});
+
+	it('returns 429 and normalizes compressed IPv6 /64 keys on POST /configure/:handle', async () => {
+		const handle = newHandle();
+		const seenKeys: string[] = [];
+		const limiter: RateLimit = {
+			limit: async ({ key }) => {
+				seenKeys.push(key);
+				return { success: false };
+			}
+		};
+		const bindings = env(memoryKv(), fakeQueue().binding, fakeRooms().binding, limiter);
+
+		const res1 = await call(
+			`/configure/${handle}`,
+			{
+				...form({ marqueeToken: TOKEN, stremioAuthKey: AUTH_KEY }),
+				headers: { 'cf-connecting-ip': '2001:db8::1' }
+			},
+			bindings
+		);
+		const res2 = await call(
+			`/configure/${handle}`,
+			{
+				...form({ marqueeToken: TOKEN, stremioAuthKey: AUTH_KEY }),
+				headers: { 'cf-connecting-ip': '2001:0db8:0:0:abcd::9' }
+			},
+			bindings
+		);
+
+		expect(res1.status).toBe(429);
+		expect(res1.headers.get('retry-after')).toBe('60');
+		expect(res2.status).toBe(429);
+		expect(seenKeys).toEqual(['ip:2001:0db8:0000:0000::/64', 'ip:2001:0db8:0000:0000::/64']);
 	});
 });
 
