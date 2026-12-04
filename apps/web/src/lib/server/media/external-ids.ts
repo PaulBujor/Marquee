@@ -1,6 +1,7 @@
 /** The only way a provider id becomes our media id: a stored alias, never a derivation. */
-import { and, eq } from 'drizzle-orm';
-import { mediaExternalIds } from '#lib/server/db/schema.js';
+import { and, eq, inArray } from 'drizzle-orm';
+import { media, mediaExternalIds } from '#lib/server/db/schema.js';
+import { chunkIds } from '#lib/server/db/chunk.js';
 import type { createDb } from '#lib/server/db/index.js';
 import type { ExternalIdProvider } from '#lib/sync/events.js';
 
@@ -26,6 +27,43 @@ export async function resolveMediaId(
 		)
 		.limit(1);
 	return row?.mediaId ?? null;
+}
+
+/** Alias lookup paired with the target's stored media type so callers can refuse type mismatches on cache hits. */
+export async function resolveMediaIdWithType(
+	db: Db,
+	provider: ExternalIdProvider,
+	externalId: string
+): Promise<{ mediaId: string; type: 'movie' | 'show' } | null> {
+	const [row] = await db
+		.select({ mediaId: mediaExternalIds.mediaId, type: media.type })
+		.from(mediaExternalIds)
+		.innerJoin(media, eq(mediaExternalIds.mediaId, media.id))
+		.where(
+			and(eq(mediaExternalIds.provider, provider), eq(mediaExternalIds.externalId, externalId))
+		)
+		.limit(1);
+	return row ?? null;
+}
+
+/** Batch alias resolution for refs sharing a provider, chunked under D1's bound-parameter cap. */
+export async function resolveMediaIds(
+	db: Db,
+	provider: ExternalIdProvider,
+	externalIds: string[]
+): Promise<Map<string, string>> {
+	const unique = [...new Set(externalIds)];
+	const resolved = new Map<string, string>();
+	for (const chunk of chunkIds(unique)) {
+		const rows = await db
+			.select({ externalId: mediaExternalIds.externalId, mediaId: mediaExternalIds.mediaId })
+			.from(mediaExternalIds)
+			.where(
+				and(eq(mediaExternalIds.provider, provider), inArray(mediaExternalIds.externalId, chunk))
+			);
+		for (const row of rows) resolved.set(row.externalId, row.mediaId);
+	}
+	return resolved;
 }
 
 /**

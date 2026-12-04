@@ -10,6 +10,12 @@ const JOB_ROUTES = {
 };
 
 let src = await readFile(WORKER, 'utf8');
+// Second append would duplicate a `const` declaration and break parsing. Vite rewrites _worker.js
+// on every build, so check idempotency before validating `export default {`.
+if (src.includes('QUEUE_ROUTES')) {
+	console.log('append-cron: handlers already present in', WORKER, '— nothing to do.');
+	process.exit(0);
+}
 // adapter-cloudflare v8 exports anonymously, and the appended handlers need a name.
 const defaultExports = src.split('export default {').length - 1;
 if (defaultExports !== 1) {
@@ -19,12 +25,6 @@ if (defaultExports !== 1) {
 }
 src = src.replace('export default {', 'const worker_default = {');
 await writeFile(WORKER, src, 'utf8');
-// Second append would duplicate a `const` declaration and break parsing. Vite rewrites _worker.js
-// on every build, so this only fires when re-run against an existing one.
-if (src.includes('QUEUE_ROUTES')) {
-	console.log('append-cron: handlers already present in', WORKER, '— nothing to do.');
-	process.exit(0);
-}
 
 // Derived from wrangler.jsonc: a rename would otherwise leave QUEUE_ROUTES[batch.queue] undefined, silently dead-lettering the backlog.
 const wrangler = JSON.parse(
@@ -33,7 +33,7 @@ const wrangler = JSON.parse(
 		.replace(/^\s*\/\/.*$/gm, '')
 		.replace(/,(\s*[}\]])/g, '$1')
 );
-const envs = [wrangler, ...Object.values(wrangler.env ?? {})];
+const envs = [wrangler, wrangler.previews, ...Object.values(wrangler.env ?? {})].filter(Boolean);
 const queueRoutes = {};
 for (const env of envs) {
 	const producers = env.queues?.producers ?? [];

@@ -45,6 +45,7 @@ const CREW_LIMIT = 3;
 const DIRECTOR_JOBS = new Set(['Director']);
 const WRITER_JOBS = new Set(['Writer', 'Screenplay', 'Story', 'Teleplay']);
 const PRODUCER_JOBS = new Set(['Producer', 'Executive Producer']);
+const YOUTUBE_KEY_RE = /^[A-Za-z0-9_-]{11}$/;
 
 /** Deduped by name — TMDB lists the same person once per job they held. */
 function crewByJob(crew: TmdbCrewMember[], jobs: Set<string>): CrewMember[] {
@@ -165,7 +166,7 @@ function normalizeDetails(
 	const tv = data as TmdbTvDetailsResponse;
 
 	const trailer = (data.videos?.results ?? []).find(
-		(v) => v.site === 'YouTube' && v.type === 'Trailer'
+		(v) => v.site === 'YouTube' && v.type === 'Trailer' && YOUTUBE_KEY_RE.test(v.key)
 	);
 
 	// Shows keep per-episode crew off this response, so their nearest equivalent is `created_by`.
@@ -199,18 +200,18 @@ function normalizeDetails(
 			? []
 			: (tv.created_by ?? []).slice(0, CREW_LIMIT).map((c) => ({ id: c.id, name: c.name })),
 		trailer: trailer ? { key: trailer.key, name: trailer.name } : null,
-		releaseDate: isMovie ? (movie.release_date ?? null) : null,
+		releaseDate: isMovie ? movie.release_date || null : null,
 		status: isMovie ? null : (tv.status ?? null),
 		inProduction: isMovie ? null : (tv.in_production ?? null),
-		firstAirDate: isMovie ? null : (tv.first_air_date ?? null),
-		lastAirDate: isMovie ? null : (tv.last_air_date ?? null),
+		firstAirDate: isMovie ? null : tv.first_air_date || null,
+		lastAirDate: isMovie ? null : tv.last_air_date || null,
 		seasons: isMovie
 			? []
 			: (tv.seasons ?? []).map((s) => ({
 					seasonNumber: s.season_number,
 					name: s.name ?? '',
 					episodeCount: s.episode_count ?? 0,
-					airDate: s.air_date ?? null,
+					airDate: s.air_date || null,
 					posterPath: s.poster_path ?? null,
 					overview: s.overview ?? ''
 				})),
@@ -231,7 +232,7 @@ function normalizeSeason(data: TmdbSeasonDetailResponse): SeasonDetail {
 		episodes: (data.episodes ?? []).map((e) => ({
 			episodeNumber: e.episode_number,
 			name: e.name ?? '',
-			airDate: e.air_date ?? null,
+			airDate: e.air_date || null,
 			overview: e.overview ?? '',
 			stillPath: e.still_path ?? null,
 			runtime: e.runtime ?? null
@@ -244,8 +245,8 @@ function normalizePerson(data: TmdbPersonResponse): PersonDetail {
 		tmdbId: data.id,
 		name: data.name ?? '',
 		biography: data.biography ?? '',
-		birthday: data.birthday ?? null,
-		deathday: data.deathday ?? null,
+		birthday: data.birthday || null,
+		deathday: data.deathday || null,
 		placeOfBirth: data.place_of_birth ?? null,
 		knownForDepartment: data.known_for_department ?? null,
 		profilePath: data.profile_path ?? null
@@ -337,7 +338,10 @@ export function createTmdbClient(apiKey: string) {
 			tmdbBreaker.recordSuccess();
 			return data;
 		} catch (err) {
-			tmdbBreaker.recordFailure();
+			// User-triggered 404/4xx answers indicate upstream health, not an outage; only count 429/5xx/transport failures.
+			if (!(err instanceof TmdbError) || err.status >= 500 || err.status === 429) {
+				tmdbBreaker.recordFailure();
+			}
 			throw err;
 		}
 	}

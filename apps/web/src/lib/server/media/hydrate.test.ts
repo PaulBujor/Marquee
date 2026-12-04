@@ -624,4 +624,100 @@ describe('refreshMedia', () => {
 		expect(await refreshMedia(db, client, 'omdb', 'movie/603', T0)).toBeNull();
 		expect(detailCalls()).toBe(0);
 	});
+
+	it('bounds season fetches concurrency to SEASON_FETCH_CONCURRENCY', async () => {
+		const db = createTestDb();
+		let inFlight = 0;
+		let maxInFlight = 0;
+		let seasonCalls = 0;
+
+		const sixSeasons: MediaDetail = {
+			...movieDefaults,
+			tmdbId: 9001,
+			imdbId: null,
+			type: 'show',
+			title: 'Multi-Season',
+			releaseDate: null,
+			status: 'Returning Series',
+			inProduction: true,
+			firstAirDate: '2026-01-01',
+			lastAirDate: null,
+			seasons: Array.from({ length: 6 }, (_, i) => ({
+				seasonNumber: i + 1,
+				name: `Season ${i + 1}`,
+				episodeCount: 1,
+				airDate: '2026-01-01',
+				posterPath: null,
+				overview: ''
+			}))
+		};
+
+		const client = {
+			async getDetails(): Promise<MediaDetail> {
+				return sixSeasons;
+			},
+			async getSeason(_id: number, seasonNumber: number): Promise<SeasonDetail> {
+				seasonCalls += 1;
+				inFlight += 1;
+				maxInFlight = Math.max(maxInFlight, inFlight);
+				await new Promise((r) => setTimeout(r, 10));
+				inFlight -= 1;
+				return { seasonNumber, name: `Season ${seasonNumber}`, overview: '', episodes: [] };
+			}
+		};
+
+		const row = await refreshMedia(db, client, 'tmdb', 'show/9001', T0);
+		expect(row!.refreshedAt).toBe(T0);
+		expect(seasonCalls).toBe(6);
+		expect(maxInFlight).toBeLessThanOrEqual(4);
+	});
+
+	it('leaves no stale row if a season fetch fails on initial insert, allowing recovery', async () => {
+		const db = createTestDb();
+		let shouldFail = true;
+
+		const twoSeasons: MediaDetail = {
+			...movieDefaults,
+			tmdbId: 9002,
+			imdbId: null,
+			type: 'show',
+			title: 'Recovering Show',
+			releaseDate: null,
+			status: 'Returning Series',
+			inProduction: true,
+			firstAirDate: '2026-01-01',
+			lastAirDate: null,
+			seasons: [1, 2].map((seasonNumber) => ({
+				seasonNumber,
+				name: `Season ${seasonNumber}`,
+				episodeCount: 1,
+				airDate: '2026-01-01',
+				posterPath: null,
+				overview: ''
+			}))
+		};
+
+		const client = {
+			async getDetails(): Promise<MediaDetail> {
+				return twoSeasons;
+			},
+			async getSeason(_id: number, seasonNumber: number): Promise<SeasonDetail> {
+				if (shouldFail && seasonNumber === 2) {
+					throw new TmdbError('season down', 503);
+				}
+				return { seasonNumber, name: `Season ${seasonNumber}`, overview: '', episodes: [] };
+			}
+		};
+
+		await expect(refreshMedia(db, client, 'tmdb', 'show/9002', T0)).rejects.toThrow('season down');
+		const [failedRow] = await db
+			.select()
+			.from(media)
+			.where(eq(media.id, seedMediaId('tmdb', 'show/9002')));
+		expect(failedRow).toBeUndefined();
+
+		shouldFail = false;
+		const recovered = await refreshMedia(db, client, 'tmdb', 'show/9002', T0 + 1000);
+		expect(recovered!.refreshedAt).toBe(T0 + 1000);
+	});
 });

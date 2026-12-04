@@ -289,6 +289,28 @@ async function markUnavailable(db: Db, existing: Media | null, now: number): Pro
 	return { ...existing, unavailableAt, version };
 }
 
+/** Bounds upstream season fan-out so long-running shows stay within TMDB and Worker limits. */
+const SEASON_FETCH_CONCURRENCY = 4;
+
+async function mapWithConcurrency<T, R>(
+	items: readonly T[],
+	concurrency: number,
+	fn: (item: T) => Promise<R>
+): Promise<R[]> {
+	const results = new Array<R>(items.length);
+	let next = 0;
+	const workerCount = Math.min(concurrency, items.length);
+	await Promise.all(
+		Array.from({ length: workerCount }, async () => {
+			while (next < items.length) {
+				const index = next++;
+				results[index] = await fn(items[index]);
+			}
+		})
+	);
+	return results;
+}
+
 /** **Throws** when TMDB fails, so a caller can tell a real refresh from a no-op and retry; `force` re-pulls within the TTL. */
 export async function refreshMedia(
 	db: Db,
@@ -321,19 +343,17 @@ export async function refreshMedia(
 	// Rethrow a season failure — otherwise the show persists with zero episodes.
 	const seasonDetails: SeasonDetail[] =
 		detail.type === 'show'
-			? await Promise.all(
-					detail.seasons.map(async (s) => {
-						try {
-							return await tmdb.getSeason(parsed.tmdbId, s.seasonNumber);
-						} catch (err) {
-							console.error(
-								`refreshMedia: getSeason failed for ${externalId} s${s.seasonNumber}`,
-								err
-							);
-							throw err;
-						}
-					})
-				)
+			? await mapWithConcurrency(detail.seasons, SEASON_FETCH_CONCURRENCY, async (s) => {
+					try {
+						return await tmdb.getSeason(parsed.tmdbId, s.seasonNumber);
+					} catch (err) {
+						console.error(
+							`refreshMedia: getSeason failed for ${externalId} s${s.seasonNumber}`,
+							err
+						);
+						throw err;
+					}
+				})
 			: [];
 
 	const { scalars, seasonRows, episodeRows } = toRows(
@@ -354,15 +374,23 @@ export async function refreshMedia(
 	await syncProviderPeople(db, personRows);
 
 	if (!existing) {
-		await db
+		const inserted = await db
 			.insert(media)
-			.values({ ...scalars, source: 'linked', version: 1, refreshedAt: now, imdbCheckedAt: now })
-			.onConflictDoNothing();
-		if (detail.type === 'show') {
-			await syncSeasons(db, id, [], seasonRows);
-			await syncEpisodes(db, id, [], episodeRows);
+			.values({ ...scalars, source: 'linked', version: 1, refreshedAt: 0, imdbCheckedAt: null })
+			.onConflictDoNothing()
+			.returning({ id: media.id });
+		if (inserted.length > 0) {
+			if (detail.type === 'show') {
+				await syncSeasons(db, id, [], seasonRows);
+				await syncEpisodes(db, id, [], episodeRows);
+			}
+			await syncCredits(db, id, creditRows);
+			// Stamp freshness only after child tables land so a mid-way error leaves the row eligible for retry.
+			await db
+				.update(media)
+				.set({ refreshedAt: now, imdbCheckedAt: now })
+				.where(and(eq(media.id, id), eq(media.refreshedAt, 0)));
 		}
-		await syncCredits(db, id, creditRows);
 	} else {
 		const oldSeasons: SeasonRow[] =
 			detail.type === 'show' ? await db.select().from(seasons).where(eq(seasons.mediaId, id)) : [];
@@ -374,8 +402,14 @@ export async function refreshMedia(
 		const changed =
 			existing.unavailableAt !== null ||
 			existing.title !== scalars.title ||
+			existing.year !== scalars.year ||
+			existing.posterPath !== scalars.posterPath ||
+			existing.backdropPath !== scalars.backdropPath ||
+			existing.overview !== scalars.overview ||
+			JSON.stringify(existing.genres ?? []) !== JSON.stringify(scalars.genres ?? []) ||
 			existing.status !== scalars.status ||
 			existing.inProduction !== scalars.inProduction ||
+			existing.firstAirDate !== scalars.firstAirDate ||
 			existing.lastAirDate !== scalars.lastAirDate ||
 			existing.releaseDate !== scalars.releaseDate ||
 			seasonSignature(oldSeasons) !== seasonSignature(seasonRows) ||

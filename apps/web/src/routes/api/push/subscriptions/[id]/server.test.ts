@@ -36,8 +36,8 @@ beforeEach(async () => {
 	await db.insert(users).values({ id: USER, email: 'u1@x.com', status: 'enabled' });
 	await db.insert(users).values({ id: OTHER, email: 'u2@x.com', status: 'enabled' });
 	await upsertSubscription(db, USER, {
-		endpoint: 'https://push.example/ep-1',
-		keys: { p256dh: 'p256', auth: 'authsecret' },
+		endpoint: 'https://fcm.googleapis.com/fcm/send/ep-1',
+		keys: { p256dh: `B${'A'.repeat(86)}`, auth: 'AQEBAQEBAQEBAQEBAQEBAQ' },
 		deviceId: 'device-1'
 	});
 	[{ id }] = await db.select({ id: pushSubscriptions.id }).from(pushSubscriptions);

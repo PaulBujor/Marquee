@@ -1,7 +1,8 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestApi, type TestApi } from '#lib/testing/http.js';
 import { applyEvents } from '#lib/server/sync/projection.js';
 import { tmdbMediaId, type EventEnvelope } from '#lib/sync/events.js';
+import { setTestBindings } from '#lib/server/test/cloudflare-workers.js';
 import { GET } from './+server';
 
 const MID = tmdbMediaId('movie', 603);
@@ -36,6 +37,10 @@ async function sequenceOf(token: string): Promise<unknown> {
 
 beforeEach(async () => {
 	api = await createTestApi();
+});
+
+afterEach(() => {
+	setTestBindings({});
 });
 
 describe('GET /api/v1/sync-state', () => {
@@ -81,5 +86,15 @@ describe('GET /api/v1/sync-state', () => {
 		const response = await api.call(GET, { path: '/api/v1/sync-state', db: null });
 
 		expect(response.status).toBe(503);
+	});
+
+	it('429s when the edge rate limiter rejects the caller', async () => {
+		setTestBindings({
+			APP_RATE_LIMITER: { limit: async () => ({ success: false }) } as never
+		});
+		const response = await syncState(api.alice.token);
+
+		expect(response.status).toBe(429);
+		expect(response.headers.get('retry-after')).toBe('60');
 	});
 });

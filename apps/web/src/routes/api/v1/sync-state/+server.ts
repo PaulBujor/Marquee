@@ -1,8 +1,10 @@
 import { json } from '@sveltejs/kit';
 import { eq } from 'drizzle-orm';
+import { env } from '#lib/server/bindings.js';
 import { authenticateApiToken } from '#lib/server/api/auth.js';
 import { syncState } from '#lib/server/db/schema.js';
-import { problem } from '#lib/server/http/problem.js';
+import { problem, tooManyRequests } from '#lib/server/http/problem.js';
+import { actorRateLimitKey, withinRateLimit } from '#lib/server/http/rate-limit.js';
 import type { RequestHandler } from './$types';
 
 /**
@@ -20,6 +22,9 @@ export const GET: RequestHandler = async ({ request, locals }) => {
 			detail: 'A valid bearer token is required.',
 			headers: { 'www-authenticate': 'Bearer' }
 		});
+	if (!(await withinRateLimit(env, 'APP_RATE_LIMITER', actorRateLimitKey(identity.userId)))) {
+		return tooManyRequests(60, 'Too many API requests. Try again shortly.');
+	}
 
 	const [row] = await locals.db
 		.select({ sequence: syncState.lastSequence })

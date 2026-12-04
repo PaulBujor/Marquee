@@ -1,5 +1,5 @@
 /** Custom rows are owner-scoped and never overwritten by shared data. */
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, lte } from 'drizzle-orm';
 import { credits, episodes, media, seasons, type Media } from '#lib/server/db/schema.js';
 import { chunkIds } from '#lib/server/db/chunk.js';
 import type { createDb } from '#lib/server/db/index.js';
@@ -103,7 +103,7 @@ export async function storeCustomMedia(
 			.map((c) => ({ ...c, personId: storedPersonId.get(c.personId) as string }));
 
 		if (!existing) {
-			await db
+			const inserted = await db
 				.insert(media)
 				.values({
 					...scalars,
@@ -113,7 +113,10 @@ export async function storeCustomMedia(
 					refreshedAt: record.editedAt,
 					updatedAt: record.editedAt
 				})
-				.onConflictDoNothing();
+				.onConflictDoNothing()
+				.returning({ id: media.id });
+			// If another request/user claimed the id concurrently, skip writing children onto it.
+			if (inserted.length === 0) continue;
 			await syncSeasons(db, record.id, [], seasonRows);
 			await syncEpisodes(db, record.id, [], episodeRows);
 			await syncCredits(db, record.id, ownCreditRows);
@@ -131,6 +134,11 @@ export async function storeCustomMedia(
 			existing.year !== scalars.year ||
 			existing.overview !== scalars.overview ||
 			existing.type !== scalars.type ||
+			existing.releaseDate !== scalars.releaseDate ||
+			existing.inProduction !== scalars.inProduction ||
+			existing.firstAirDate !== scalars.firstAirDate ||
+			existing.lastAirDate !== scalars.lastAirDate ||
+			JSON.stringify(existing.genres ?? []) !== JSON.stringify(scalars.genres ?? []) ||
 			seasonSignature(oldSeasons) !== seasonSignature(seasonRows) ||
 			episodeSignature(oldEpisodes) !== episodeSignature(episodeRows) ||
 			creditSignature(oldCredits) !== creditSignature(ownCreditRows);
@@ -148,7 +156,13 @@ export async function storeCustomMedia(
 				updatedAt: record.editedAt,
 				version: changed ? existing.version + 1 : existing.version
 			})
-			.where(and(eq(media.id, record.id), eq(media.ownerUserId, userId)));
+			.where(
+				and(
+					eq(media.id, record.id),
+					eq(media.ownerUserId, userId),
+					lte(media.updatedAt, record.editedAt)
+				)
+			);
 		stored.push(record.id);
 	}
 	return stored;

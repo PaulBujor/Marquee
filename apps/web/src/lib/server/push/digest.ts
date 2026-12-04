@@ -11,7 +11,7 @@ import {
 } from '#lib/server/db/schema.js';
 import { parseTmdbExternalId } from '#lib/server/media/hydrate.js';
 import { createPushSender, type PushSender, type PushPayload } from './index';
-import { chunkIds } from '#lib/server/db/chunk.js';
+import { chunkIds, chunkRows } from '#lib/server/db/chunk.js';
 import type { createDb } from '#lib/server/db/index.js';
 
 type Db = ReturnType<typeof createDb>;
@@ -28,6 +28,7 @@ const ACTIVE_SHOW_STATUSES = ['want_to_watch', 'watching', 'completed'] as const
 
 // Serial sends, so an unbounded run exceeds the Worker's CPU/subrequest budget and silently drops whoever came last.
 export const DIGEST_MAX_USERS_PER_RUN = 200;
+export const DIGEST_MAX_SENDS_PER_RUN = 40;
 /** Past this many changed titles the sync summary names none of them. */
 const SYNCED_TITLE_CAP = 25;
 /** How many changed titles a small sync summary names. */
@@ -363,6 +364,7 @@ interface Delivery {
 	delivered: boolean;
 	sent: number;
 	pruned: number;
+	prunedIds: string[];
 }
 
 // Serial per subscription, so one gone endpoint is pruned without starving the others.
@@ -370,10 +372,13 @@ async function deliver(
 	db: Db,
 	subs: PushSubscriptionRow[],
 	payload: PushPayload,
-	sender: PushSender
+	sender: PushSender,
+	budget: { remaining: number }
 ): Promise<Delivery> {
-	const outcome: Delivery = { delivered: false, sent: 0, pruned: 0 };
+	const outcome: Delivery = { delivered: false, sent: 0, pruned: 0, prunedIds: [] };
 	for (const sub of subs) {
+		if (budget.remaining <= 0) break;
+		budget.remaining -= 1;
 		const result = await sender.send(
 			{ endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
 			payload
@@ -384,6 +389,7 @@ async function deliver(
 		} else if (result.gone) {
 			await db.delete(pushSubscriptions).where(eq(pushSubscriptions.id, sub.id));
 			outcome.pruned += 1;
+			outcome.prunedIds.push(sub.id);
 		}
 	}
 	return outcome;
@@ -515,43 +521,59 @@ export async function sendNewReleaseDigest(
 	let dueUsers = 0;
 	let sent = 0;
 	let pruned = 0;
+	const budget = { remaining: DIGEST_MAX_SENDS_PER_RUN };
 
 	for (const { userId, date } of batch) {
-		const userSubs = subsByUser.get(userId);
-		if (!userSubs || userSubs.length === 0) continue; // unsubscribed between the two passes
+		if (budget.remaining <= 0) {
+			console.warn(
+				`cron: notifications — reached ${DIGEST_MAX_SENDS_PER_RUN} send cap; remaining users wait for the next run`
+			);
+			break;
+		}
+		let activeSubs = subsByUser.get(userId);
+		if (!activeSubs || activeSubs.length === 0) continue; // unsubscribed between the two passes
 		dueUsers += 1;
 
-		const from = subtractDays(date, GRACE_DAYS);
-		const fresh = await filterUnsent(db, await findReleases(db, userId, from, date));
+		try {
+			const from = subtractDays(date, GRACE_DAYS);
+			const fresh = await filterUnsent(db, await findReleases(db, userId, from, date));
 
-		for (const group of groupReleases(fresh)) {
-			const delivery = await deliver(db, userSubs, group.payload, sender);
-			sent += delivery.sent;
-			pruned += delivery.pruned;
-			// Per-release ledger writes: a later run finding one more episode must not re-notify the rest of the group.
-			if (delivery.delivered) {
-				for (const item of group.items) {
+			for (const group of groupReleases(fresh)) {
+				if (activeSubs.length === 0 || budget.remaining <= 0) break;
+				const delivery = await deliver(db, activeSubs, group.payload, sender, budget);
+				sent += delivery.sent;
+				pruned += delivery.pruned;
+				if (delivery.prunedIds.length > 0) {
+					const gone = new Set(delivery.prunedIds);
+					activeSubs = activeSubs.filter((s) => !gone.has(s.id));
+				}
+				// Per-release ledger writes: a later run finding one more episode must not re-notify the rest of the group.
+				if (delivery.delivered) {
+					const rows = group.items.map((item) => ({ id: item.key, userId, sentAt: now }));
+					for (const chunk of chunkRows(rows)) {
+						await db.insert(notificationLog).values(chunk).onConflictDoNothing();
+					}
+				}
+			}
+
+			if (activeSubs.length === 0 || budget.remaining <= 0) continue;
+
+			// One push per window whatever the volume: the marker is the last event sequence announced.
+			const synced = await findSyncedChanges(db, userId, await lastAnnouncedSequence(db, userId));
+			const payload = summariseSyncedChanges(synced.titles);
+			if (payload) {
+				const delivery = await deliver(db, activeSubs, payload, sender, budget);
+				sent += delivery.sent;
+				pruned += delivery.pruned;
+				if (delivery.delivered) {
 					await db
 						.insert(notificationLog)
-						.values({ id: item.key, userId, sentAt: now })
+						.values({ id: syncedMarkerId(userId, synced.lastSequence), userId, sentAt: now })
 						.onConflictDoNothing();
 				}
 			}
-		}
-
-		// One push per window whatever the volume: the marker is the last event sequence announced.
-		const synced = await findSyncedChanges(db, userId, await lastAnnouncedSequence(db, userId));
-		const payload = summariseSyncedChanges(synced.titles);
-		if (payload) {
-			const delivery = await deliver(db, userSubs, payload, sender);
-			sent += delivery.sent;
-			pruned += delivery.pruned;
-			if (delivery.delivered) {
-				await db
-					.insert(notificationLog)
-					.values({ id: syncedMarkerId(userId, synced.lastSequence), userId, sentAt: now })
-					.onConflictDoNothing();
-			}
+		} catch (err) {
+			console.error('cron: notifications user failed:', userId, err);
 		}
 	}
 

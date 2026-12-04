@@ -63,4 +63,10 @@ describe('PushForgeSender', () => {
 		const sender = new PushForgeSender('{}', 'mailto:a@b.c');
 		expect(await sender.send(TARGET, PAYLOAD)).toEqual({ ok: false, status: 429, gone: false });
 	});
+
+	it('catches errors thrown while signing the push request without rejecting', async () => {
+		vi.mocked(buildPushHTTPRequest).mockRejectedValueOnce(new Error('invalid p256dh key'));
+		const sender = new PushForgeSender('{}', 'mailto:a@b.c');
+		expect(await sender.send(TARGET, PAYLOAD)).toEqual({ ok: false, status: 0, gone: false });
+	});
 });

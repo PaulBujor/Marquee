@@ -188,4 +188,27 @@ describe('POST /api/queue/imdb-aliases', () => {
 		expect(outcomes).toEqual(['ack', 'ack']);
 		expect(await aliasesFor(id)).toHaveLength(1);
 	});
+
+	it('400s on malformed JSON or an invalid message body', async () => {
+		const invalidShape = await api.call(POST, {
+			method: 'POST',
+			path: '/api/queue/imdb-aliases',
+			headers: { 'x-cron-key': SECRET },
+			body: {
+				messages: [{ body: { mediaId: '', provider: 'tmdb', externalId: 'x' }, attempts: 0 }]
+			}
+		});
+		expect(invalidShape.status).toBe(400);
+
+		const badJson = await POST({
+			request: {
+				headers: { get: (name: string) => (name === 'x-cron-key' ? SECRET : null) },
+				json: async () => {
+					throw new SyntaxError('bad');
+				}
+			},
+			locals: { db: api.db }
+		} as unknown as Parameters<typeof POST>[0]);
+		expect(badJson.status).toBe(400);
+	});
 });

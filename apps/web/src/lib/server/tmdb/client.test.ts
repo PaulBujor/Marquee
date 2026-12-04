@@ -205,7 +205,7 @@ const MOVIE_DETAILS: TmdbMovieDetailsResponse = {
 	videos: {
 		results: [
 			{ key: 'teaser1', name: 'Teaser', site: 'YouTube', type: 'Teaser' },
-			{ key: 'yt-trailer', name: 'Official Trailer', site: 'YouTube', type: 'Trailer' }
+			{ key: 'dQw4w9WgXcQ', name: 'Official Trailer', site: 'YouTube', type: 'Trailer' }
 		]
 	},
 	external_ids: { imdb_id: 'tt1375666' }
@@ -230,7 +230,7 @@ const TV_DETAILS: TmdbTvDetailsResponse = {
 		cast: [{ id: 3, name: 'Bryan Cranston', character: 'Walter White', profile_path: '/bc.jpg' }]
 	},
 	videos: {
-		results: [{ key: 'bb-trailer', name: 'Trailer', site: 'YouTube', type: 'Trailer' }]
+		results: [{ key: 'abcdefghijk', name: 'Trailer', site: 'YouTube', type: 'Trailer' }]
 	},
 	seasons: [
 		{
@@ -302,7 +302,7 @@ describe('createTmdbClient.getDetails', () => {
 			writers: [{ id: 10, name: 'Christopher Nolan' }],
 			producers: [{ id: 11, name: 'Emma Thomas' }],
 			creators: [],
-			trailer: { key: 'yt-trailer', name: 'Official Trailer' },
+			trailer: { key: 'dQw4w9WgXcQ', name: 'Official Trailer' },
 			releaseDate: '2010-07-16',
 			status: null,
 			inProduction: null,
@@ -324,7 +324,7 @@ describe('createTmdbClient.getDetails', () => {
 			year: 2008,
 			runtime: 47,
 			genres: ['Drama'],
-			trailer: { key: 'bb-trailer', name: 'Trailer' },
+			trailer: { key: 'abcdefghijk', name: 'Trailer' },
 			releaseDate: null,
 			status: 'Ended',
 			inProduction: false,
@@ -431,13 +431,59 @@ describe('createTmdbClient.getDetails', () => {
 				results: [
 					{ key: 'vimeo1', name: 'Vimeo Trailer', site: 'Vimeo', type: 'Trailer' },
 					{ key: 'clip1', name: 'Clip', site: 'YouTube', type: 'Clip' },
-					{ key: 'yt-first', name: 'First YT Trailer', site: 'YouTube', type: 'Trailer' },
-					{ key: 'yt-second', name: 'Second YT Trailer', site: 'YouTube', type: 'Trailer' }
+					{ key: 'ytFirst1234', name: 'First YT Trailer', site: 'YouTube', type: 'Trailer' },
+					{ key: 'ytSecond123', name: 'Second YT Trailer', site: 'YouTube', type: 'Trailer' }
 				]
 			}
 		});
 		const detail = await createTmdbClient('key').getDetails('movie', 1);
-		expect(detail.trailer).toEqual({ key: 'yt-first', name: 'First YT Trailer' });
+		expect(detail.trailer).toEqual({ key: 'ytFirst1234', name: 'First YT Trailer' });
+	});
+
+	it('rejects malformed YouTube trailer keys and falls back to the next valid trailer or null', async () => {
+		mockFetch({
+			...MOVIE_DETAILS,
+			videos: {
+				results: [
+					{ key: '../bad?key=', name: 'Bad', site: 'YouTube', type: 'Trailer' },
+					{ key: 'short', name: 'Too Short', site: 'YouTube', type: 'Trailer' },
+					{ key: 'validKey_12', name: 'Valid Trailer', site: 'YouTube', type: 'Trailer' }
+				]
+			}
+		});
+		const valid = await createTmdbClient('key').getDetails('movie', 1);
+		expect(valid.trailer).toEqual({ key: 'validKey_12', name: 'Valid Trailer' });
+
+		mockFetch({
+			...MOVIE_DETAILS,
+			videos: { results: [{ key: 'not-valid!', name: 'Bad', site: 'YouTube', type: 'Trailer' }] }
+		});
+		const none = await createTmdbClient('key').getDetails('movie', 1);
+		expect(none.trailer).toBeNull();
+	});
+
+	it('normalizes empty-string dates to null on movies, shows, and episodes', async () => {
+		mockFetch({ ...MOVIE_DETAILS, release_date: '' });
+		const movie = await createTmdbClient('key').getDetails('movie', 27205);
+		expect(movie.releaseDate).toBeNull();
+
+		mockFetch({
+			...TV_DETAILS,
+			first_air_date: '',
+			last_air_date: '',
+			seasons: [{ ...TV_DETAILS.seasons![0], air_date: '' }]
+		});
+		const show = await createTmdbClient('key').getDetails('show', 1396);
+		expect(show.firstAirDate).toBeNull();
+		expect(show.lastAirDate).toBeNull();
+		expect(show.seasons[0].airDate).toBeNull();
+
+		mockFetch({
+			...SEASON_DETAILS,
+			episodes: [{ ...SEASON_DETAILS.episodes![0], air_date: '' }]
+		});
+		const season = await createTmdbClient('key').getSeason(1396, 1);
+		expect(season.episodes[0].airDate).toBeNull();
 	});
 
 	it('leaves trailer null when there is no YouTube trailer', async () => {
@@ -872,5 +918,18 @@ describe('createTmdbClient.findByExternalId', () => {
 			name: 'TmdbError',
 			status: 500
 		});
+	});
+
+	it('does not trip the circuit breaker on repeated 404 responses', async () => {
+		const spy = mockFetch({}, { status: 404 });
+		const client = createTmdbClient('key');
+
+		for (let i = 0; i < 6; i++) {
+			await expect(client.getDetails('movie', i + 1)).rejects.toMatchObject({
+				name: 'TmdbError',
+				status: 404
+			});
+		}
+		expect(spy).toHaveBeenCalledTimes(6);
 	});
 });

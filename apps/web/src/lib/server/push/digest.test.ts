@@ -14,6 +14,7 @@ import {
 import type { EventPayload, TrackingStatus } from '#lib/sync/events.js';
 import type { PushPayload, PushResult, PushSender, PushTarget } from './index';
 import {
+	DIGEST_MAX_SENDS_PER_RUN,
 	localDateHour,
 	selectNotifiableEpisodes,
 	sendNewReleaseDigest,
@@ -717,5 +718,97 @@ describe('sendNewReleaseDigest', () => {
 			sender
 		);
 		expect(result).toEqual({ dueUsers: 1, sent: 0, pruned: 0 });
+	});
+
+	it('does not reuse a subscription pruned during release delivery for synced changes', async () => {
+		await seedSub(db, 'https://push.example/dead', MADRID);
+		await seedSub(db, 'https://push.example/live', MADRID);
+		await seedShowEpisode(db, '2026-07-27', 'watching');
+		await seedApiEvent('episode.watched', SHOW, { season: 2, episode: 1 });
+
+		const { sender, calls } = fakeSender(new Set(['https://push.example/dead']));
+		const result = await sendNewReleaseDigest(db, {} as Env, NOW, sender);
+
+		expect(result.pruned).toBe(1);
+		expect(calls.filter((c) => c.endpoint === 'https://push.example/dead')).toHaveLength(1);
+		expect(calls.filter((c) => c.endpoint === 'https://push.example/live')).toHaveLength(2);
+	});
+
+	it('isolates per-user errors so one failing user does not abort subsequent users', async () => {
+		await db.insert(users).values({ id: 'user-2', email: 'u2@x.com', status: 'enabled' });
+		await seedSub(db, 'https://push.example/boom', MADRID);
+		await db.insert(pushSubscriptions).values({
+			userId: 'user-2',
+			endpoint: 'https://push.example/ok',
+			p256dh: 'p256',
+			auth: 'authsecret',
+			deviceId: 'device-2',
+			timezone: MADRID,
+			createdAt: NOW,
+			lastUsedAt: NOW
+		});
+		await seedShowEpisode(db, '2026-07-27', 'watching');
+		await db
+			.insert(tracking)
+			.values({ id: 'user-2::' + SHOW, userId: 'user-2', mediaId: SHOW, status: 'watching' });
+
+		const delivered: string[] = [];
+		const sender: PushSender = {
+			async send(target) {
+				if (target.endpoint === 'https://push.example/boom') {
+					throw new Error('unexpected push error');
+				}
+				delivered.push(target.endpoint);
+				return { ok: true, status: 201, gone: false };
+			}
+		};
+
+		const result = await sendNewReleaseDigest(db, {} as Env, NOW, sender);
+		expect(result.dueUsers).toBe(2);
+		expect(delivered).toEqual(['https://push.example/ok']);
+	});
+
+	it('caps total sends per run at DIGEST_MAX_SENDS_PER_RUN', async () => {
+		const extraUsers = Array.from({ length: DIGEST_MAX_SENDS_PER_RUN + 5 }, (_, i) => ({
+			id: `cap-user-${i}`,
+			email: `cap-${i}@x.com`,
+			status: 'enabled' as const
+		}));
+		await db.insert(users).values(extraUsers);
+		await db.insert(pushSubscriptions).values(
+			extraUsers.map((u, i) => ({
+				userId: u.id,
+				endpoint: `https://push.example/cap-${i}`,
+				p256dh: 'p256',
+				auth: 'authsecret',
+				deviceId: `dev-${i}`,
+				timezone: MADRID,
+				createdAt: NOW,
+				lastUsedAt: NOW
+			}))
+		);
+		await db
+			.insert(media)
+			.values({ id: SHOW, type: 'show', title: 'Breaking Bad', externalId: 'show/1396' });
+		await db.insert(events).values(
+			extraUsers.map((u, i) => ({
+				id: `evt-cap-${i}`,
+				userId: u.id,
+				sequence: 1,
+				type: 'tracking.added' as const,
+				entityId: SHOW,
+				payload: { status: 'watching' as const },
+				deviceId: 'bridge',
+				origin: 'api' as const,
+				clientCreatedAt: NOW.getTime(),
+				serverReceivedAt: NOW
+			}))
+		);
+
+		const { sender, calls } = fakeSender();
+		const result = await sendNewReleaseDigest(db, {} as Env, NOW, sender);
+
+		expect(calls).toHaveLength(DIGEST_MAX_SENDS_PER_RUN);
+		expect(result.sent).toBe(DIGEST_MAX_SENDS_PER_RUN);
 	});
 });

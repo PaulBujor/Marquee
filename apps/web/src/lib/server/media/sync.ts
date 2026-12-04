@@ -15,7 +15,7 @@ import type { createDb } from '#lib/server/db/index.js';
 import type { TmdbClient } from '#lib/server/tmdb/index.js';
 import { loadCreditsForMedia } from './credits';
 import { storeCustomMedia } from './custom';
-import { resolveMediaId } from './external-ids';
+import { resolveMediaIds } from './external-ids';
 import { refreshMedia } from './hydrate';
 
 type Db = ReturnType<typeof createDb>;
@@ -23,15 +23,29 @@ type SeasonRecord = NonNullable<MediaRecord['seasons']>[number];
 type EpisodeRecord = NonNullable<MediaRecord['episodes']>[number];
 
 /**
- * The id a ref names: a stored alias if one exists, else the id derivation would give it.
- *
- * A miss derives rather than failing — a title nobody has stored yet is the normal case for a ref.
+ * Maps each requested ref to its stored alias id or derived seed id via batched per-provider queries.
  */
-async function resolveRefId(db: Db, ref: MediaSyncRequest['refs'][number]): Promise<string> {
-	return (
-		(await resolveMediaId(db, ref.provider, ref.externalId)) ??
-		seedMediaId(ref.provider, ref.externalId)
-	);
+async function resolveRefMap(
+	db: Db,
+	refs: MediaSyncRequest['refs']
+): Promise<Map<string, MediaSyncRequest['refs'][number]>> {
+	const byProvider = new Map<MediaSyncRequest['refs'][number]['provider'], string[]>();
+	for (const ref of refs) {
+		const list = byProvider.get(ref.provider) ?? [];
+		list.push(ref.externalId);
+		byProvider.set(ref.provider, list);
+	}
+	const aliasMaps = new Map<string, Map<string, string>>();
+	for (const [provider, externalIds] of byProvider) {
+		aliasMaps.set(provider, await resolveMediaIds(db, provider, externalIds));
+	}
+	const refById = new Map<string, MediaSyncRequest['refs'][number]>();
+	for (const ref of refs) {
+		const id =
+			aliasMaps.get(ref.provider)?.get(ref.externalId) ?? seedMediaId(ref.provider, ref.externalId);
+		refById.set(id, ref);
+	}
+	return refById;
 }
 
 /** An unbounded pass blows the Worker CPU limit on a cold client or bulk import; `pending` tells the client to loop. */
@@ -166,9 +180,7 @@ export async function resolveMediaSync(
 	// A ref may name a title already stored under an alias, so the alias is asked first — deriving one
 	// would mint a second id for a title that is already stored. A miss derives, unchanged: that is
 	// exactly the id a title nobody has stored yet gets.
-	const refById = new Map(
-		await Promise.all(req.refs.map(async (ref) => [await resolveRefId(db, ref), ref] as const))
-	);
+	const refById = await resolveRefMap(db, req.refs);
 	const haveVersion = new Map(req.have.map((h) => [h.id, h.version]));
 	const pushedCustom = req.custom ?? [];
 	const requestedIds = [

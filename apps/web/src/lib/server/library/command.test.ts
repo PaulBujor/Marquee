@@ -359,9 +359,27 @@ describe('libraryCommandSchema', () => {
 
 	it('accepts an independent subset of fields, including a clearing rating', () => {
 		expect(libraryCommandSchema.safeParse({ rating: null }).success).toBe(true);
+		expect(libraryCommandSchema.safeParse({ removed: true }).success).toBe(true);
 		expect(libraryCommandSchema.safeParse({ favorite: false, removed: true }).success).toBe(true);
+		expect(
+			libraryCommandSchema.safeParse({ removed: true, allEpisodes: { watched: false } }).success
+		).toBe(true);
 		expect(libraryCommandSchema.safeParse({ season: { season: 0, watched: true } }).success).toBe(
 			true
 		);
+	});
+
+	it('rejects removed: true combined with active mutations', () => {
+		for (const bad of [
+			{ removed: true, status: 'watching' },
+			{ removed: true, favorite: true },
+			{ removed: true, rating: 5 },
+			{ removed: true, rating: null },
+			{ removed: true, season: { season: 1, watched: true } },
+			{ removed: true, allEpisodes: { watched: true } },
+			{ removed: true, episodes: [{ season: 1, episode: 1, watched: true }] }
+		]) {
+			expect(libraryCommandSchema.safeParse(bad).success).toBe(false);
+		}
 	});
 });

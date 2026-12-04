@@ -6,6 +6,7 @@ import type { RequestHandler } from './$types';
 /** Fetched client-side so switching seasons never touches the URL or browser history. */
 export const GET: RequestHandler = async ({ locals, params }) => {
 	if (!locals.user) error(401, 'Unauthorized.');
+	if (params.type !== 'show') error(404, 'Not found.');
 
 	const id = Number(params.id);
 	const seasonNumber = Number(params.season);
