@@ -14,6 +14,12 @@ export const SETTINGS_SECTIONS = [
 		description: 'Passkeys and API tokens.'
 	},
 	{
+		slug: 'integrations',
+		href: '/settings/integrations',
+		title: 'Integrations',
+		description: 'Connect Stremio and external services.'
+	},
+	{
 		slug: 'data',
 		href: '/settings/data',
 		title: 'Data & sync',

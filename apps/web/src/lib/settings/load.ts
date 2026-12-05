@@ -1,5 +1,6 @@
 import { redirect } from '@sveltejs/kit';
 import { EMAIL_CHANGE_TTL_MINUTES } from '#lib/email-change.js';
+import { DEFAULT_STREMIO_BRIDGE_URL } from './integrations.js';
 
 /** The slice of the session user the settings cards read. */
 export interface SettingsUser {
@@ -10,6 +11,7 @@ export interface SettingsUser {
 export interface SettingsLoadData {
 	user: SettingsUser;
 	codeTtlMinutes: number;
+	stremioBridgeUrl: string;
 }
 
 /** Universal load for every settings page: the signed-in user and the email-change code TTL.
@@ -17,9 +19,13 @@ export interface SettingsLoadData {
 export async function loadSettings({
 	parent
 }: {
-	parent: () => Promise<{ user: SettingsUser | null }>;
+	parent: () => Promise<{ user: SettingsUser | null; stremioBridgeUrl?: string | null }>;
 }): Promise<SettingsLoadData> {
-	const { user } = await parent();
+	const { user, stremioBridgeUrl } = await parent();
 	if (!user) redirect(303, '/login');
-	return { user, codeTtlMinutes: EMAIL_CHANGE_TTL_MINUTES };
+	return {
+		user,
+		codeTtlMinutes: EMAIL_CHANGE_TTL_MINUTES,
+		stremioBridgeUrl: stremioBridgeUrl ?? DEFAULT_STREMIO_BRIDGE_URL
+	};
 }
