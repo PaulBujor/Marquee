@@ -1,5 +1,20 @@
 import { vi } from 'vitest';
 
+/** Wraps `fetchImpl` to fail loudly if a single Worker invocation exceeds `maxSubrequests`. */
+export function budgetedFetch(
+	fetchImpl: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
+	maxSubrequests = 50
+): typeof fetch {
+	let subrequests = 0;
+	return (async (input: RequestInfo | URL, init?: RequestInit) => {
+		subrequests += 1;
+		if (subrequests > maxSubrequests) {
+			throw new Error(`Too many subrequests (${subrequests} > ${maxSubrequests})`);
+		}
+		return fetchImpl(input, init);
+	}) as typeof fetch;
+}
+
 /**
  * The slice of a service binding the bridge uses — `fetch` — recording every request so a call can
  * be proved to have gone through the binding rather than the public network.

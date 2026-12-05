@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
+import { chunkBySize } from '#lib/server/db/chunk.js';
 import { createTestDb } from '#lib/server/db/test-db.js';
 import { sharePreviewWarms, sharePreviews, users } from '#lib/server/db/schema.js';
 import {
@@ -278,13 +279,14 @@ describe('the per-account cap', () => {
 	it('refuses to warm past the hourly cap, and spends no provider call', async () => {
 		const db = await seedDb();
 		const fetchSpy = stubFetch(MOVIE);
-		await db.insert(sharePreviewWarms).values(
-			Array.from({ length: WARM_MAX_PER_HOUR }, (_, i) => ({
-				id: `warm-${i}`,
-				userId: USER_ID,
-				createdAt: new Date(NOW - 1000)
-			}))
-		);
+		const warmRows = Array.from({ length: WARM_MAX_PER_HOUR }, (_, i) => ({
+			id: `warm-${i}`,
+			userId: USER_ID,
+			createdAt: new Date(NOW - 1000)
+		}));
+		for (const chunk of chunkBySize(warmRows, 25)) {
+			await db.insert(sharePreviewWarms).values(chunk);
+		}
 
 		expect(
 			await warmTitlePreview(db, 'key', { userId: USER_ID, type: 'movie', id: 603, now: NOW })

@@ -13,6 +13,7 @@ import {
 } from './pass-schedule';
 import type { Snapshot } from './reconcile';
 import { cinemetaApi } from './testing/cinemeta';
+import { fakeStorage } from './testing/do';
 import { memoryKv } from './testing/kv';
 import {
 	type LibraryItem,
@@ -28,46 +29,6 @@ const KEYS = [`${SERIES}:1:1`, `${SERIES}:1:2`];
 const API = 'https://api.strem.io/api';
 const CATALOGUE = 'https://v3-cinemeta.strem.io';
 const MARQUEE = 'https://marquee.paulbujor.net';
-
-/** The slice of `DurableObjectStorage` the room uses, over two maps. */
-function fakeStorage() {
-	const values = new Map<string, unknown>();
-	const alarms: number[] = [];
-
-	const storage = {
-		get: async (key: string | string[]) =>
-			Array.isArray(key)
-				? new Map(key.filter((one) => values.has(one)).map((one) => [one, values.get(one)]))
-				: values.get(key),
-		put: async (keyOrEntries: string | Record<string, unknown>, value?: unknown) => {
-			if (typeof keyOrEntries === 'string') {
-				values.set(keyOrEntries, value);
-				return;
-			}
-			for (const [key, entry] of Object.entries(keyOrEntries)) values.set(key, entry);
-		},
-		delete: async (key: string | string[]) => {
-			for (const one of Array.isArray(key) ? key : [key]) values.delete(one);
-		},
-		deleteAll: async () => {
-			values.clear();
-		},
-		getAlarm: async () => alarms.at(-1) ?? null,
-		setAlarm: async (at: number) => {
-			alarms.push(at);
-		},
-		deleteAlarm: async () => {
-			alarms.length = 0;
-		}
-	};
-
-	// SAFETY: the room reaches only the members above; the rest of DurableObjectStorage is unused.
-	return { storage, values, armed: () => alarms.at(-1) ?? null } as unknown as {
-		storage: DurableObjectStorage;
-		values: Map<string, unknown>;
-		armed: () => number | null;
-	};
-}
 
 const record: BridgeRecord = {
 	marqueeToken: 'mqr_test',

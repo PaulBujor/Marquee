@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { eq, sql } from 'drizzle-orm';
+import { chunkBySize } from '#lib/server/db/chunk.js';
 import { createTestDb } from '#lib/server/db/test-db.js';
 import {
 	adminAudit,
@@ -85,11 +86,13 @@ describe('deleteUser', () => {
 			title: `Show ${i}`,
 			ownerUserId: 'user-1'
 		}));
-		await db.insert(media).values(extraMedia);
-		await db.insert(seasons).values(extraMedia.map((m) => ({ mediaId: m.id, seasonNumber: 1 })));
-		await db
-			.insert(episodes)
-			.values(extraMedia.map((m) => ({ mediaId: m.id, seasonNumber: 1, episodeNumber: 1 })));
+		for (const chunk of chunkBySize(extraMedia, 8)) {
+			await db.insert(media).values(chunk);
+			await db.insert(seasons).values(chunk.map((m) => ({ mediaId: m.id, seasonNumber: 1 })));
+			await db
+				.insert(episodes)
+				.values(chunk.map((m) => ({ mediaId: m.id, seasonNumber: 1, episodeNumber: 1 })));
+		}
 
 		expect(await deleteUser(db, actor, 'user-1')).toEqual({
 			ok: true,

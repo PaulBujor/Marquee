@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { chunkBySize } from '#lib/server/db/chunk.js';
 import { createTestDb } from '#lib/server/db/test-db.js';
 import { sharePreviewWarms, sharePreviews, users } from '#lib/server/db/schema.js';
 import { WARM_MAX_PER_HOUR } from '#lib/server/share/preview.js';
@@ -136,13 +137,14 @@ describe('POST /api/share/preview', () => {
 		const db = await makeDb();
 		const fetchSpy = vi.fn();
 		vi.stubGlobal('fetch', fetchSpy);
-		await db.insert(sharePreviewWarms).values(
-			Array.from({ length: WARM_MAX_PER_HOUR }, (_, i) => ({
-				id: `warm-${i}`,
-				userId: USER_ID,
-				createdAt: new Date()
-			}))
-		);
+		const warmRows = Array.from({ length: WARM_MAX_PER_HOUR }, (_, i) => ({
+			id: `warm-${i}`,
+			userId: USER_ID,
+			createdAt: new Date()
+		}));
+		for (const chunk of chunkBySize(warmRows, 25)) {
+			await db.insert(sharePreviewWarms).values(chunk);
+		}
 
 		const res = await POST(makeEvent({ db, body: { type: 'movie', id: 603 } }));
 		expect(res.status).toBe(429);
