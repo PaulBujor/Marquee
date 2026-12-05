@@ -124,9 +124,11 @@ summary{cursor:pointer}
 
 const HEADERS: Record<string, string> = {
 	'content-type': 'text/html; charset=utf-8',
-	// The handle in the URL is a credential, so neither page belongs in a cache or a Referer.
+	// The handle in the URL is a credential, so neither page belongs in a cache or a cross-site
+	// Referer; `same-origin` suppresses cross-origin Referer without causing browsers to send `Origin: null`
+	// on same-origin form POSTs.
 	'cache-control': 'no-store',
-	'referrer-policy': 'no-referrer',
+	'referrer-policy': 'same-origin',
 	'x-content-type-options': 'nosniff',
 	'x-frame-options': 'DENY',
 	'strict-transport-security': 'max-age=63072000; includeSubDomains',
@@ -259,7 +261,7 @@ ${bridge}`
 <input type="hidden" name="action" value="start-link">
 <button type="submit">Authorize with Stremio</button>
 </form>
-<p class="hint">Generates a one-click Stremio sign-in link — no DevTools required.</p>
+<p class="hint">Creates a link to approve access in your Stremio account.</p>
 <form method="post">
 ${token}
 <details>

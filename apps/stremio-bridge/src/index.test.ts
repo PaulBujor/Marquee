@@ -223,6 +223,27 @@ describe('routing', () => {
 			body
 		});
 		expect(crossSite.status).toBe(403);
+
+		const nullOriginNoSite = await call(`/configure/${handle}`, {
+			method: 'POST',
+			headers: { origin: 'null' },
+			body
+		});
+		expect(nullOriginNoSite.status).toBe(403);
+
+		const nullOriginCrossSite = await call(`/configure/${handle}`, {
+			method: 'POST',
+			headers: { origin: 'null', 'sec-fetch-site': 'cross-site' },
+			body
+		});
+		expect(nullOriginCrossSite.status).toBe(403);
+
+		const sameOriginNull = await call(`/configure/${handle}`, {
+			method: 'POST',
+			headers: { origin: 'null', 'sec-fetch-site': 'same-origin' },
+			body: new FormData()
+		});
+		expect(sameOriginNull.status).toBe(400);
 	});
 
 	it('returns 429 and normalizes compressed IPv6 /64 keys on POST /configure/:handle', async () => {
@@ -291,7 +312,7 @@ describe('pairing', () => {
 		expect(res.status).toBe(200);
 		expect(res.headers.get('content-type')).toContain('text/html');
 		expect(res.headers.get('cache-control')).toBe('no-store');
-		expect(res.headers.get('referrer-policy')).toBe('no-referrer');
+		expect(res.headers.get('referrer-policy')).toBe('same-origin');
 		expect(res.headers.get('x-frame-options')).toBe('DENY');
 		expect(res.headers.get('content-security-policy')).toContain("default-src 'none'");
 
