@@ -1,12 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-	StremioError,
-	createLinkCode,
-	datastoreGet,
-	datastoreMeta,
-	datastorePut,
-	readLinkCode
-} from './stremio';
+import { StremioError, datastoreGet, datastoreMeta, datastorePut } from './stremio';
 import { libraryItem, stremioAccountApi } from './testing/stremio';
 
 const API = 'https://api.strem.io/api';
@@ -150,42 +143,5 @@ describe('a failed call', () => {
 			code: 429,
 			message: 'Stremio answered HTTP 429'
 		});
-	});
-});
-
-describe('link.stremio.com pairing helpers', () => {
-	it('creates a valid link session and rejects untrusted redirect/origin targets', async () => {
-		const okFetch = async () =>
-			Response.json({
-				result: { code: 'KYV5', link: 'https://link.stremio.com/KYV5' }
-			});
-		expect(await createLinkCode({ fetchImpl: okFetch as typeof fetch })).toEqual({
-			code: 'KYV5',
-			link: 'https://link.stremio.com/KYV5'
-		});
-
-		const evilFetch = async () =>
-			Response.json({
-				result: { code: 'KYV5', link: 'https://evil.example/KYV5' }
-			});
-		await expect(createLinkCode({ fetchImpl: evilFetch as typeof fetch })).rejects.toMatchObject({
-			code: -1
-		});
-	});
-
-	it('returns pending on error code 101, resolves authKey when approved, and rejects malformed codes', async () => {
-		const pendingFetch = async () =>
-			Response.json({ error: { code: 101, message: 'Invalid or expired token' } });
-		expect(await readLinkCode('KYV5', { fetchImpl: pendingFetch as typeof fetch })).toEqual({
-			status: 'pending'
-		});
-
-		const approvedFetch = async () => Response.json({ result: { authKey: 'stremio-auth-123' } });
-		expect(await readLinkCode('KYV5', { fetchImpl: approvedFetch as typeof fetch })).toEqual({
-			status: 'ok',
-			authKey: 'stremio-auth-123'
-		});
-
-		await expect(readLinkCode('bad-code!')).rejects.toMatchObject({ code: -1 });
 	});
 });

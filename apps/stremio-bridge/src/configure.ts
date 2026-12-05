@@ -117,7 +117,9 @@ code{display:block;overflow-wrap:anywhere;background:#1a1e22;border:1px solid #2
 border-radius:8px;padding:10px 12px;font-size:.8125rem;margin:8px 0}
 code.inline{display:inline;padding:0;border:0;background:none;font-size:inherit}
 .error{color:#f0b429}
+.ok{color:#2dd4bf}
 .hint{font-size:.8125rem;color:#8b949e;margin:6px 0 0}
+[hidden]{display:none!important}
 details{margin:8px 0 0;font-size:.8125rem;color:#8b949e}
 summary{cursor:pointer}
 `.trim();
@@ -132,10 +134,144 @@ const HEADERS: Record<string, string> = {
 	'x-content-type-options': 'nosniff',
 	'x-frame-options': 'DENY',
 	'strict-transport-security': 'max-age=63072000; includeSubDomains',
-	// Every value on these pages is either ours or escaped, so the CSP is the second fence.
+	// Every value on these pages is either ours or escaped, and `/configure.js` only talks to Stremio's
+	// link endpoint to exchange a one-time pairing code for an auth key.
 	'content-security-policy':
-		"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+		"default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src https://link.stremio.com; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
 };
+
+const LINK_API = 'https://link.stremio.com/api/v2';
+
+const CONFIGURE_SCRIPT = `(() => {
+	const box = document.getElementById('stremio-link-box');
+	const btn = document.getElementById('stremio-link-btn');
+	const statusEl = document.getElementById('stremio-link-status');
+	const approveEl = document.getElementById('stremio-approve-link');
+	const keyInput = document.getElementById('stremioAuthKey');
+	const submitBtn = document.getElementById('stremio-submit-btn');
+	const form = btn && btn.form;
+	if (!box || !btn || !statusEl || !approveEl || !keyInput) return;
+
+	const mode = box.dataset.mode === 'save' ? 'Save' : 'Connect';
+	const defaultBtnText = btn.textContent || 'Authorize with Stremio';
+	let timer = 0;
+	let runId = 0;
+
+	function setStatus(text, kind) {
+		statusEl.textContent = text;
+		statusEl.className = kind ? 'hint ' + kind : 'hint';
+		statusEl.hidden = !text;
+	}
+
+	function stopPoll() {
+		if (timer) {
+			clearInterval(timer);
+			timer = 0;
+		}
+	}
+
+	async function startLink() {
+		const id = ++runId;
+		stopPoll();
+		approveEl.hidden = true;
+		btn.disabled = true;
+		btn.textContent = 'Starting authorization...';
+		setStatus('', '');
+
+		let code;
+		let link;
+		try {
+			const res = await fetch('${LINK_API}/create?type=Create');
+			const data = await res.json();
+			code = data && data.result && data.result.code;
+			const rawLink = data && data.result && data.result.link;
+			if (typeof code !== 'string' || !/^[A-Za-z0-9]{4,16}$/.test(code) || typeof rawLink !== 'string') {
+				throw new Error('bad response');
+			}
+			const parsed = new URL(rawLink);
+			if (parsed.protocol !== 'https:' || parsed.origin !== 'https://link.stremio.com') {
+				throw new Error('untrusted link');
+			}
+			link = parsed.toString();
+		} catch {
+			if (id !== runId) return;
+			btn.disabled = false;
+			btn.textContent = defaultBtnText;
+			setStatus('Could not start Stremio authorization. Try again or paste your auth key below.', 'error');
+			return;
+		}
+
+		if (id !== runId) return;
+		approveEl.href = link;
+		approveEl.textContent = 'Approve on Stremio (code ' + code + ')';
+		approveEl.hidden = false;
+		setStatus('Open the link above, approve in Stremio, and wait here until it confirms.', '');
+		btn.textContent = 'Generate a new Stremio code';
+		btn.className = 'secondary';
+		btn.disabled = false;
+
+		let attempts = 0;
+		timer = setInterval(async () => {
+			if (id !== runId) {
+				stopPoll();
+				return;
+			}
+			attempts += 1;
+			if (attempts > 120) {
+				stopPoll();
+				setStatus('Stremio authorization timed out. Generate a new code and try again.', 'error');
+				return;
+			}
+			try {
+				const res = await fetch('${LINK_API}/read?type=Read&code=' + encodeURIComponent(code));
+				const data = await res.json();
+				if (id !== runId) return;
+				const authKey = data && data.result && data.result.authKey;
+				if (typeof authKey === 'string' && authKey.length > 0) {
+					stopPoll();
+					keyInput.value = authKey;
+					approveEl.hidden = true;
+					setStatus('Stremio authorized. Enter your Marquee API token and click ' + mode + '.', 'ok');
+					if (submitBtn) submitBtn.className = '';
+					return;
+				}
+				if (data && data.error && data.error.code !== 101) {
+					stopPoll();
+					setStatus('Stremio answered: ' + (data.error.message || 'authorization failed') + '.', 'error');
+				}
+			} catch {
+				// Transient poll error; keep retrying on the next tick.
+			}
+		}, 2500);
+	}
+
+	btn.addEventListener('click', () => {
+		void startLink();
+	});
+
+	if (form) {
+		form.addEventListener('submit', (event) => {
+			const submitter = event.submitter;
+			if (submitter && submitter.value === 'unpair') return;
+			if (timer && !keyInput.value.trim()) {
+				event.preventDefault();
+				setStatus('Open the Approve on Stremio link above and wait for confirmation first.', 'error');
+			}
+		});
+	}
+})();`;
+
+export function renderConfigureScript(): Response {
+	return new Response(CONFIGURE_SCRIPT, {
+		status: 200,
+		headers: {
+			'content-type': 'text/javascript; charset=utf-8',
+			'cache-control': 'no-store',
+			'x-content-type-options': 'nosniff',
+			'strict-transport-security': 'max-age=63072000; includeSubDomains'
+		}
+	});
+}
 
 const ENTITIES: Record<string, string> = {
 	'&': '&amp;',
@@ -149,11 +285,12 @@ const ENTITIES: Record<string, string> = {
 const escapeHtml = (value: string): string =>
 	value.replace(/[&<>"']/g, (character) => ENTITIES[character]);
 
-function page(title: string, main: string, status = 200): Response {
+function page(title: string, main: string, status = 200, includeScript = false): Response {
+	const script = includeScript ? '<script src="/configure.js" defer></script>' : '';
 	const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex"><title>Marquee bridge</title>
-<style>${CSS}</style></head><body><main><h1>${title}</h1>${main}</main></body></html>`;
+<style>${CSS}</style></head><body><main><h1>${title}</h1>${main}</main>${script}</body></html>`;
 
 	return new Response(html, { status, headers: HEADERS });
 }
@@ -165,8 +302,6 @@ export interface FormOptions {
 	paired?: boolean;
 	/** Marquee rejected the stored token on this date; nothing from Stremio is being saved. */
 	authFailedAt?: string;
-	/** Active `link.stremio.com` approval session generated via `action=start-link`. */
-	linkSession?: { code: string; link: string };
 	status?: number;
 }
 
@@ -183,7 +318,7 @@ function humanTime(iso: string): string {
 }
 
 export function renderForm(handle: string, options: FormOptions = {}): Response {
-	const { error, paired = false, authFailedAt, linkSession, status = error ? 400 : 200 } = options;
+	const { error, paired = false, authFailedAt, status = error ? 400 : 200 } = options;
 
 	// The rejected-token state leads: every event is discarded until someone acts on it. Re-pairing
 	// needs the token the bridge was paired with, so a revoked one cannot be repaired here.
@@ -215,15 +350,11 @@ export function renderForm(handle: string, options: FormOptions = {}): Response 
 ${paired ? '<p class="hint">Leave it blank to keep the key this bridge already uses.</p>' : ''}
 <p class="hint">In Stremio Web (<code class="inline">web.stremio.com</code>), run <code class="inline">JSON.parse(localStorage.getItem("profile")).auth.key</code> in the browser console.</p>`;
 
-	const linkSection = linkSession
-		? `<p><strong>Step 1:</strong> Approve this connection in Stremio (opens in a new tab):</p>
-<a class="button" href="${escapeHtml(linkSession.link)}" target="_blank" rel="noopener noreferrer">Approve on Stremio (code ${escapeHtml(linkSession.code)})</a>
-<p class="hint">After approving in Stremio, enter your Marquee API token below and click ${paired ? 'Save' : 'Connect'}.</p>`
-		: '';
-
-	const linkHidden = linkSession
-		? `<input type="hidden" name="linkCode" value="${escapeHtml(linkSession.code)}">`
-		: '';
+	const linkBox = `<div id="stremio-link-box" data-mode="${paired ? 'save' : 'connect'}">
+<button type="button" id="stremio-link-btn"${paired ? ' class="secondary"' : ''}>${paired ? 'Authorize a new Stremio key' : 'Authorize with Stremio'}</button>
+<p id="stremio-link-status" class="hint"${paired ? ' hidden' : ''}>Creates a link to approve access in your Stremio account.</p>
+<a id="stremio-approve-link" class="button" target="_blank" rel="noopener noreferrer" hidden>Approve on Stremio</a>
+</div>`;
 
 	// Two “start a new bridge” sentences on one screen read as a stutter, and the rejected banner
 	// has already given that advice.
@@ -236,45 +367,31 @@ ${paired ? '<p class="hint">Leave it blank to keep the key this bridge already u
 	// One form, one token on paired handles: the submitting button names the action, and the token
 	// field is the proof for all actions.
 	const body = paired
-		? `${rejected}${intro}${linkSection}
+		? `${rejected}${intro}
 <form method="post">
-${linkHidden}${token}
+${linkBox}${token}
 <details>
-<summary>${linkSession ? 'Or paste a Stremio auth key manually' : 'Stremio auth key (optional)'}</summary>
+<summary>Stremio auth key (optional)</summary>
 ${manualKeyInput}
 </details>
-<button type="submit">Save</button>
-<button type="submit" class="secondary" formnovalidate name="action" value="start-link">${linkSession ? 'Generate a new Stremio code' : 'Authorize a new Stremio key'}</button>
+<button id="stremio-submit-btn" type="submit">Save</button>
 <button type="submit" class="secondary" name="action" value="unpair">Disconnect this bridge</button>
 </form>
 ${bridge}`
-		: linkSession
-			? `${intro}${linkSection}
+		: `${intro}
 <form method="post">
-${linkHidden}${token}
-<button type="submit">Connect</button>
-<button type="submit" class="secondary" formnovalidate name="action" value="start-link">Generate a new Stremio code</button>
-</form>
-${bridge}`
-			: `${intro}
-<form method="post">
-<input type="hidden" name="action" value="start-link">
-<button type="submit">Authorize with Stremio</button>
-</form>
-<p class="hint">Creates a link to approve access in your Stremio account.</p>
-<form method="post">
-${token}
+${linkBox}${token}
 <details>
 <summary>Or paste a Stremio auth key manually</summary>
 ${manualKeyInput}
 </details>
-<button type="submit" class="secondary">Connect</button>
+<button id="stremio-submit-btn" type="submit" class="secondary">Connect</button>
 </form>
 ${bridge}`;
 
 	const title = paired ? (authFailedAt ? 'Bridge not saving' : 'Bridge paired') : 'Connect Stremio';
 
-	return page(title, body, status);
+	return page(title, body, status, true);
 }
 
 export function renderResult(host: string, handle: string, options: { unpaired?: boolean } = {}) {

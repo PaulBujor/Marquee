@@ -314,12 +314,16 @@ describe('pairing', () => {
 		expect(res.headers.get('cache-control')).toBe('no-store');
 		expect(res.headers.get('referrer-policy')).toBe('same-origin');
 		expect(res.headers.get('x-frame-options')).toBe('DENY');
-		expect(res.headers.get('content-security-policy')).toContain("default-src 'none'");
+		const csp = res.headers.get('content-security-policy');
+		expect(csp).toContain("default-src 'none'");
+		expect(csp).toContain("script-src 'self'");
+		expect(csp).toContain('connect-src https://link.stremio.com');
 
 		const html = await res.text();
 		expect(html).toContain('name="marqueeToken"');
 		expect(html).toContain('name="stremioAuthKey"');
-		// The Stremio key is only findable in DevTools, so the primary path never leads with that.
+		expect(html).toContain('<script src="/configure.js" defer></script>');
+		// The Stremio key is only findable manually, so the primary path never leads with that.
 		expect(html).toContain('<details>');
 	});
 
@@ -612,27 +616,17 @@ describe('pairing', () => {
 		expect(html).toContain('name="action" value="unpair"');
 	});
 
-	it('guides unpaired users through link.stremio.com authorization without DevTools', async () => {
-		const account = stremioAccountApi({ authKey: AUTH_KEY });
-		marquee.answers(() => Response.json({ entries: [], nextCursor: null }));
+	it('serves the browser link-authorization helper script and pairs encrypted credentials', async () => {
+		stubServices();
 
-		let approved = false;
-		const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-			const url = String(input instanceof Request ? input.url : input);
-			if (url === 'https://link.stremio.com/api/v2/create?type=Create') {
-				return Response.json({
-					result: { code: 'ABCD', link: 'https://link.stremio.com/ABCD' }
-				});
-			}
-			if (url === 'https://link.stremio.com/api/v2/read?type=Read&code=ABCD') {
-				return approved
-					? Response.json({ result: { authKey: AUTH_KEY } })
-					: Response.json({ error: { code: 101, message: 'Invalid or expired token' } });
-			}
-			if (new URL(url).origin === STREMIO_ORIGIN) return account.fetch(url, init);
-			throw new Error(`unexpected fetch: ${url}`);
-		});
-		vi.stubGlobal('fetch', fetch);
+		const scriptRes = await call('/configure.js');
+		expect(scriptRes.status).toBe(200);
+		expect(scriptRes.headers.get('content-type')).toContain('text/javascript');
+		expect(scriptRes.headers.get('cache-control')).toBe('no-store');
+		const js = await scriptRes.text();
+		expect(js).toContain('https://link.stremio.com/api/v2');
+
+		expect((await call('/configure.js', { method: 'POST' })).status).toBe(405);
 
 		const handle = newHandle();
 		const keyBytes = Uint8Array.from({ length: 32 }, (_, i) => i + 5);
@@ -641,28 +635,16 @@ describe('pairing', () => {
 			BRIDGE_KV_KEY: btoa(String.fromCharCode(...keyBytes))
 		};
 
-		const step1 = await call(`/configure/${handle}`, form({ action: 'start-link' }), bindings);
-		expect(step1.status).toBe(200);
-		const step1Html = await step1.text();
-		expect(step1Html).toContain('https://link.stremio.com/ABCD');
-		expect(step1Html).toContain('name="linkCode" value="ABCD"');
+		const formRes = await call(`/configure/${handle}`, undefined, bindings);
+		expect(formRes.status).toBe(200);
+		const formHtml = await formRes.text();
+		expect(formHtml).toContain('id="stremio-link-btn"');
+		expect(formHtml).toContain('id="stremio-approve-link"');
+		expect(formHtml.match(/<form /g)).toHaveLength(1);
 
-		// Submitting before approving in Stremio keeps the active link session open.
-		const pendingRes = await call(
-			`/configure/${handle}`,
-			form({ marqueeToken: TOKEN, linkCode: 'ABCD' }),
-			bindings
-		);
-		expect(pendingRes.status).toBe(400);
-		const pendingHtml = await pendingRes.text();
-		expect(pendingHtml).toContain('Stremio approval is still pending');
-		expect(pendingHtml).toContain('name="linkCode" value="ABCD"');
-
-		// After approving on Stremio, pairing completes and encrypts KV at rest.
-		approved = true;
 		const doneRes = await call(
 			`/configure/${handle}`,
-			form({ marqueeToken: TOKEN, linkCode: 'ABCD' }),
+			form({ marqueeToken: TOKEN, stremioAuthKey: AUTH_KEY }),
 			bindings
 		);
 		expect(doneRes.status).toBe(200);
