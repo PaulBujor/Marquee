@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { newHandle, readBridge, writeBridge, type BridgeRecord } from './bridges';
-import { MAX_DELIVERY_ATTEMPTS, consume, deliver } from './queue';
+import { MAX_DELIVERY_ATTEMPTS, applyInbound, consume, deliver } from './queue';
 import { fakeRooms } from './testing/do';
 import { fakeFetcher } from './testing/fetcher';
 import { memoryKv } from './testing/kv';
@@ -33,18 +33,26 @@ const record = (overrides: Partial<BridgeRecord> = {}): BridgeRecord => ({
  */
 const marquee = fakeFetcher();
 
-const env = (BRIDGES = memoryKv(), ROOMS = fakeRooms().binding): Env => ({
-	BRIDGES,
-	INBOUND: fakeQueue().binding,
-	HANDLE_ROOM: ROOMS,
-	CONFIGURE_LIMITER: { limit: async () => ({ success: true }) },
-	MARQUEE: marquee.fetcher,
-	MARQUEE_API_URL: MARQUEE,
-	STREMIO_API_URL: STREMIO
-});
+const env = (BRIDGES = memoryKv(), rooms = fakeRooms()): Env => {
+	const bindings: Env = {
+		BRIDGES,
+		INBOUND: fakeQueue().binding,
+		HANDLE_ROOM: rooms.binding,
+		CONFIGURE_LIMITER: { limit: async () => ({ success: true }) },
+		MARQUEE: marquee.fetcher,
+		MARQUEE_API_URL: MARQUEE,
+		STREMIO_API_URL: STREMIO
+	};
+	rooms.setDeliver(async (body) => {
+		const { outcome, applied } = await applyInbound(bindings, body);
+		if (applied > 0) rooms.nudged.push(body.handle);
+		return outcome;
+	});
+	return bindings;
+};
 
 async function paired(overrides: Partial<BridgeRecord> = {}, rooms = fakeRooms()) {
-	const bindings = env(memoryKv(), rooms.binding);
+	const bindings = env(memoryKv(), rooms);
 	const handle = newHandle();
 	await writeBridge(bindings.BRIDGES, handle, record(overrides));
 	return { handle, bindings, rooms };
@@ -374,6 +382,12 @@ describe('deliver', () => {
 		expect(calls).toHaveLength(2);
 		expect(items(calls[0])[0].episodes).toHaveLength(500);
 		expect(items(calls[1])[0].episodes).toHaveLength(100);
+	});
+
+	it('retries when HandleRoom RPC fails so serialization is never bypassed', async () => {
+		const { handle, bindings } = await paired({}, fakeRooms({ failDeliver: true }));
+
+		expect(await deliver(bindings, inboundBody({ handle }))).toBe('retry');
 	});
 });
 

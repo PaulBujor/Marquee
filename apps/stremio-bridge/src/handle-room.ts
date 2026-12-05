@@ -42,6 +42,7 @@ import {
 	type BlockReason
 } from './pass-schedule';
 import type { Snapshot } from './reconcile';
+import { applyInbound, type InboundMessage, type Outcome } from './queue';
 import { STREMIO_INDEX_VERSION, type StremioIndex, readIndexRecord } from './stremio-index';
 
 const STATUS_KEY = 'status';
@@ -99,6 +100,17 @@ type AlarmOutcome =
 	| { kind: 'skipped'; result: null; blocked: BlockReason | null; probed: false };
 
 export class HandleRoom extends DurableObject<Env> {
+	#serial: Promise<void> = Promise.resolve();
+
+	private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+		const next = this.#serial.then(fn, fn);
+		this.#serial = next.then(
+			() => undefined,
+			() => undefined
+		);
+		return next;
+	}
+
 	/**
 	 * The coalescing entry point. Idempotent inside the window: a second nudge finds the alarm
 	 * already due and leaves it where it is, so a burst of events is still one pass.
@@ -113,6 +125,34 @@ export class HandleRoom extends DurableObject<Env> {
 		await this.ctx.storage.setAlarm(alarmAt);
 	}
 
+	/**
+	 * Applies an inbound Stremio event inside the room's lock so delayed queue retries cannot
+	 * overlap or overwrite a newer reconciled pass.
+	 */
+	async deliverInbound(body: InboundMessage): Promise<Outcome> {
+		return this.runSerialized(async () => {
+			const status = statusFrom(await this.ctx.storage.get<unknown>(STATUS_KEY));
+			const receivedAt = Date.parse(body.receivedAt);
+			const lastPassAt = status.lastRunAt ? Date.parse(status.lastRunAt) : Number.NaN;
+			if (
+				!Number.isNaN(receivedAt) &&
+				!Number.isNaN(lastPassAt) &&
+				status.lastError === null &&
+				this.env.DRY_RUN !== '1' &&
+				receivedAt < lastPassAt
+			) {
+				console.log(
+					`[room] ${shortHandle(body.handle)} ${body.id} stale retry (${body.receivedAt} < ${status.lastRunAt}), dropping`
+				);
+				return 'ack';
+			}
+
+			const { outcome, applied } = await applyInbound(this.env, body);
+			if (applied > 0) await this.nudge();
+			return outcome;
+		});
+	}
+
 	/** Clears all Durable Object state and alarms when a handle is unpaired. */
 	async reset(): Promise<void> {
 		await this.ctx.storage.deleteAlarm();
@@ -120,6 +160,10 @@ export class HandleRoom extends DurableObject<Env> {
 	}
 
 	async alarm(): Promise<void> {
+		return this.runSerialized(() => this.#runAlarm());
+	}
+
+	async #runAlarm(): Promise<void> {
 		// Armed before the run, not only after it: firing consumes the alarm, so an invocation killed
 		// mid-run — CPU or wall limit, a deploy, an eviction — would leave a handle with no alarm at all,
 		// and nothing else would ever re-arm it. The normal path below replaces this with the schedule
@@ -226,7 +270,9 @@ export class HandleRoom extends DurableObject<Env> {
 	 */
 	private async run(forced: boolean): Promise<AlarmOutcome> {
 		const handle = this.ctx.id.name;
-		const bridge = handle ? await readBridge(this.env.BRIDGES, handle) : null;
+		const bridge = handle
+			? await readBridge(this.env.BRIDGES, handle, this.env.BRIDGE_KV_KEY)
+			: null;
 		// Unpaired, or Marquee already rejected this bridge's token: there is nothing to read, and a
 		// pass would fail the same way. A re-pair writes a fresh record and nudges the room, so the
 		// refusal is one step from recovery — but the skip has to say which case it was, because a
@@ -260,7 +306,7 @@ export class HandleRoom extends DurableObject<Env> {
 			// the alarm's backoff like any other failure. The probe answers 401 the same way, so it is
 			// classified here rather than around the pass alone.
 			if (thrown instanceof MarqueeError && isDeadToken(thrown.status))
-				await markAuthFailed(this.env.BRIDGES, handle, bridge);
+				await markAuthFailed(this.env.BRIDGES, handle, bridge, this.env.BRIDGE_KV_KEY);
 			throw thrown;
 		}
 	}

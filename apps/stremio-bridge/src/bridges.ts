@@ -50,19 +50,122 @@ export function newHandle(): string {
 	return `sbr_${btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')}`;
 }
 
+interface EncryptedBridgeEnvelope {
+	v: 1;
+	alg: 'A256GCM';
+	iv: string;
+	ct: string;
+}
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+function toBase64Url(bytes: Uint8Array): string {
+	let binary = '';
+	for (const byte of bytes) binary += String.fromCharCode(byte);
+	return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+}
+
+function fromBase64Any(value: string): Uint8Array {
+	const normalized = value.trim().replaceAll('-', '+').replaceAll('_', '/');
+	const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=');
+	const binary = atob(padded);
+	const bytes = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+	return bytes;
+}
+
+async function importAesKey(rawKey: string): Promise<CryptoKey> {
+	const keyBytes = fromBase64Any(rawKey);
+	if (keyBytes.byteLength !== 32) {
+		throw new Error(`BRIDGE_KV_KEY must decode to 32 bytes (got ${keyBytes.byteLength})`);
+	}
+	return crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+
+function isEncryptedEnvelope(value: unknown): value is EncryptedBridgeEnvelope {
+	const candidate = value as Partial<EncryptedBridgeEnvelope> | null;
+	return (
+		typeof candidate === 'object' &&
+		candidate !== null &&
+		candidate.v === 1 &&
+		candidate.alg === 'A256GCM' &&
+		typeof candidate.iv === 'string' &&
+		typeof candidate.ct === 'string'
+	);
+}
+
+async function encryptRecord(
+	handle: string,
+	record: BridgeRecord,
+	encryptionKey: string
+): Promise<string> {
+	const key = await importAesKey(encryptionKey);
+	const iv = crypto.getRandomValues(new Uint8Array(12));
+	const plaintext = textEncoder.encode(JSON.stringify(record));
+	const additionalData = textEncoder.encode(handle);
+	const ciphertext = await crypto.subtle.encrypt(
+		{ name: 'AES-GCM', iv, additionalData },
+		key,
+		plaintext
+	);
+	const envelope: EncryptedBridgeEnvelope = {
+		v: 1,
+		alg: 'A256GCM',
+		iv: toBase64Url(iv),
+		ct: toBase64Url(new Uint8Array(ciphertext))
+	};
+	return JSON.stringify(envelope);
+}
+
 /** Rejects anything that is not a handle we could have minted, before it reaches KV. */
 export const isHandle = (value: string): boolean => HANDLE_PATTERN.test(value);
 
-export async function readBridge(kv: KVNamespace, handle: string): Promise<BridgeRecord | null> {
-	return await kv.get<BridgeRecord>(key(handle), 'json');
+export async function readBridge(
+	kv: KVNamespace,
+	handle: string,
+	encryptionKey?: string
+): Promise<BridgeRecord | null> {
+	const raw = await kv.get<unknown>(key(handle), 'json');
+	if (raw === null || raw === undefined) return null;
+
+	if (!isEncryptedEnvelope(raw)) {
+		return raw as BridgeRecord;
+	}
+
+	if (!encryptionKey) {
+		console.error(`[bridges] ${shortHandle(handle)} encrypted record requires BRIDGE_KV_KEY`);
+		return null;
+	}
+
+	try {
+		const keyObj = await importAesKey(encryptionKey);
+		const iv = fromBase64Any(raw.iv);
+		const ct = fromBase64Any(raw.ct);
+		const plaintext = await crypto.subtle.decrypt(
+			{ name: 'AES-GCM', iv, additionalData: textEncoder.encode(handle) },
+			keyObj,
+			ct
+		);
+		return JSON.parse(textDecoder.decode(plaintext)) as BridgeRecord;
+	} catch (error) {
+		console.error(
+			`[bridges] ${shortHandle(handle)} failed to decrypt record (${error instanceof Error ? error.name : 'unknown error'})`
+		);
+		return null;
+	}
 }
 
 export async function writeBridge(
 	kv: KVNamespace,
 	handle: string,
-	record: BridgeRecord
+	record: BridgeRecord,
+	encryptionKey?: string
 ): Promise<void> {
-	await kv.put(key(handle), JSON.stringify(record));
+	const payload = encryptionKey
+		? await encryptRecord(handle, record, encryptionKey)
+		: JSON.stringify(record);
+	await kv.put(key(handle), payload);
 }
 
 export async function deleteBridge(kv: KVNamespace, handle: string): Promise<void> {
@@ -77,11 +180,12 @@ export async function deleteBridge(kv: KVNamespace, handle: string): Promise<voi
 export async function markAuthFailed(
 	kv: KVNamespace,
 	handle: string,
-	bridge: BridgeRecord
+	bridge: BridgeRecord,
+	encryptionKey?: string
 ): Promise<void> {
 	if (bridge.authFailedAt) return;
 
-	const fresh = await readBridge(kv, handle);
+	const fresh = await readBridge(kv, handle, encryptionKey);
 	if (
 		!fresh ||
 		fresh.createdAt !== bridge.createdAt ||
@@ -90,16 +194,22 @@ export async function markAuthFailed(
 	)
 		return;
 
-	await writeBridge(kv, handle, { ...fresh, authFailedAt: new Date().toISOString() });
+	await writeBridge(
+		kv,
+		handle,
+		{ ...fresh, authFailedAt: new Date().toISOString() },
+		encryptionKey
+	);
 }
 
 /** Back in business: a bridge that is working must not keep advertising an old rejection. */
 export async function clearAuthFailed(
 	kv: KVNamespace,
 	handle: string,
-	bridge: BridgeRecord
+	bridge: BridgeRecord,
+	encryptionKey?: string
 ): Promise<void> {
-	const fresh = await readBridge(kv, handle);
+	const fresh = await readBridge(kv, handle, encryptionKey);
 	if (
 		!fresh ||
 		fresh.createdAt !== bridge.createdAt ||
@@ -110,5 +220,5 @@ export async function clearAuthFailed(
 
 	const cleared = { ...fresh };
 	delete cleared.authFailedAt;
-	await writeBridge(kv, handle, cleared);
+	await writeBridge(kv, handle, cleared, encryptionKey);
 }

@@ -590,6 +590,70 @@ describe('pairing', () => {
 		expect(html).toContain('>Save</button>');
 		expect(html).toContain('name="action" value="unpair"');
 	});
+
+	it('guides unpaired users through link.stremio.com authorization without DevTools', async () => {
+		const account = stremioAccountApi({ authKey: AUTH_KEY });
+		marquee.answers(() => Response.json({ entries: [], nextCursor: null }));
+
+		let approved = false;
+		const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input instanceof Request ? input.url : input);
+			if (url === 'https://link.stremio.com/api/v2/create?type=Create') {
+				return Response.json({
+					result: { code: 'ABCD', link: 'https://link.stremio.com/ABCD' }
+				});
+			}
+			if (url === 'https://link.stremio.com/api/v2/read?type=Read&code=ABCD') {
+				return approved
+					? Response.json({ result: { authKey: AUTH_KEY } })
+					: Response.json({ error: { code: 101, message: 'Invalid or expired token' } });
+			}
+			if (new URL(url).origin === STREMIO_ORIGIN) return account.fetch(url, init);
+			throw new Error(`unexpected fetch: ${url}`);
+		});
+		vi.stubGlobal('fetch', fetch);
+
+		const handle = newHandle();
+		const keyBytes = Uint8Array.from({ length: 32 }, (_, i) => i + 5);
+		const bindings: Env = {
+			...env(),
+			BRIDGE_KV_KEY: btoa(String.fromCharCode(...keyBytes))
+		};
+
+		const step1 = await call(`/configure/${handle}`, form({ action: 'start-link' }), bindings);
+		expect(step1.status).toBe(200);
+		const step1Html = await step1.text();
+		expect(step1Html).toContain('https://link.stremio.com/ABCD');
+		expect(step1Html).toContain('name="linkCode" value="ABCD"');
+
+		// Submitting before approving in Stremio keeps the active link session open.
+		const pendingRes = await call(
+			`/configure/${handle}`,
+			form({ marqueeToken: TOKEN, linkCode: 'ABCD' }),
+			bindings
+		);
+		expect(pendingRes.status).toBe(400);
+		const pendingHtml = await pendingRes.text();
+		expect(pendingHtml).toContain('Stremio approval is still pending');
+		expect(pendingHtml).toContain('name="linkCode" value="ABCD"');
+
+		// After approving on Stremio, pairing completes and encrypts KV at rest.
+		approved = true;
+		const doneRes = await call(
+			`/configure/${handle}`,
+			form({ marqueeToken: TOKEN, linkCode: 'ABCD' }),
+			bindings
+		);
+		expect(doneRes.status).toBe(200);
+		expect(await doneRes.text()).toContain(`stremio://bridge.test/${handle}/manifest.json`);
+
+		const storedRaw = await bindings.BRIDGES.get(`handle:${handle}`);
+		expect(storedRaw).not.toContain(AUTH_KEY);
+		expect(await readBridge(bindings.BRIDGES, handle, bindings.BRIDGE_KV_KEY)).toMatchObject({
+			marqueeToken: TOKEN,
+			stremioAuthKey: AUTH_KEY
+		});
+	});
 });
 
 describe('library events', () => {

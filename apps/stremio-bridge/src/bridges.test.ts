@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	clearAuthFailed,
 	deleteBridge,
@@ -140,5 +140,67 @@ describe('the auth-failed stamp', () => {
 
 		await clearAuthFailed(kv, handle, { ...original, authFailedAt: 'stale' });
 		expect(await readBridge(kv, handle)).toEqual(rotated);
+	});
+});
+
+describe('KV credential encryption', () => {
+	const keyBytes = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+	const keyBase64 = btoa(String.fromCharCode(...keyBytes));
+	const otherKey = btoa(String.fromCharCode(...keyBytes.map((b) => b ^ 0xff)));
+
+	it('encrypts stored credentials at rest and decrypts them with the matching handle AAD', async () => {
+		const kv = memoryKv();
+		const handle = newHandle();
+
+		await writeBridge(kv, handle, record, keyBase64);
+
+		const rawText = await kv.get(`handle:${handle}`);
+		expect(rawText).toBeTruthy();
+		expect(rawText).not.toContain(record.marqueeToken);
+		expect(rawText).not.toContain(record.stremioAuthKey);
+		expect(JSON.parse(rawText!)).toMatchObject({ v: 1, alg: 'A256GCM' });
+
+		expect(await readBridge(kv, handle, keyBase64)).toEqual(record);
+	});
+
+	it('rejects wrong key, missing key, and handle AAD mismatch, while still reading legacy plaintext', async () => {
+		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const kv = memoryKv();
+		const handle = newHandle();
+		await writeBridge(kv, handle, record, keyBase64);
+
+		expect(await readBridge(kv, handle)).toBeNull();
+		expect(await readBridge(kv, handle, otherKey)).toBeNull();
+
+		// Copying the ciphertext under another handle must fail GCM AAD authentication.
+		const otherHandle = newHandle();
+		const rawText = await kv.get(`handle:${handle}`);
+		await kv.put(`handle:${otherHandle}`, rawText!);
+		expect(await readBridge(kv, otherHandle, keyBase64)).toBeNull();
+		expect(errSpy).toHaveBeenCalled();
+
+		// Legacy unencrypted records still deserialize cleanly while BRIDGE_KV_KEY is enabled.
+		const legacyHandle = newHandle();
+		await writeBridge(kv, legacyHandle, record);
+		expect(await readBridge(kv, legacyHandle, keyBase64)).toEqual(record);
+
+		errSpy.mockRestore();
+	});
+
+	it('preserves encryption across markAuthFailed and clearAuthFailed, and rejects invalid key lengths', async () => {
+		const kv = memoryKv();
+		const handle = newHandle();
+		await writeBridge(kv, handle, record, keyBase64);
+
+		await markAuthFailed(kv, handle, record, keyBase64);
+		const stamped = await readBridge(kv, handle, keyBase64);
+		expect(stamped?.authFailedAt).toEqual(expect.any(String));
+		const rawAfterStamp = await kv.get(`handle:${handle}`);
+		expect(rawAfterStamp).not.toContain(record.marqueeToken);
+
+		await clearAuthFailed(kv, handle, stamped!, keyBase64);
+		expect(await readBridge(kv, handle, keyBase64)).toEqual(record);
+
+		await expect(writeBridge(kv, handle, record, btoa('too-short'))).rejects.toThrow(/32 bytes/);
 	});
 });

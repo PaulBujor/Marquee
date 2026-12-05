@@ -163,6 +163,8 @@ export interface FormOptions {
 	paired?: boolean;
 	/** Marquee rejected the stored token on this date; nothing from Stremio is being saved. */
 	authFailedAt?: string;
+	/** Active `link.stremio.com` approval session generated via `action=start-link`. */
+	linkSession?: { code: string; link: string };
 	status?: number;
 }
 
@@ -179,7 +181,7 @@ function humanTime(iso: string): string {
 }
 
 export function renderForm(handle: string, options: FormOptions = {}): Response {
-	const { error, paired = false, authFailedAt, status = error ? 400 : 200 } = options;
+	const { error, paired = false, authFailedAt, linkSession, status = error ? 400 : 200 } = options;
 
 	// The rejected-token state leads: every event is discarded until someone acts on it. Re-pairing
 	// needs the token the bridge was paired with, so a revoked one cannot be repaired here.
@@ -203,17 +205,23 @@ export function renderForm(handle: string, options: FormOptions = {}): Response 
 <label for="marqueeToken">Marquee API token</label>
 <input id="marqueeToken" name="marqueeToken" type="password" required autocomplete="off"
  spellcheck="false" placeholder="mqr_…">
-<p class="hint">${paired ? 'The token this bridge is paired with — it is how you prove the bridge is yours.' : 'Marquee → Settings → API tokens → new token, labelled “Stremio”.'}</p>`;
+<p class="hint">${paired ? 'The token this bridge is paired with — it is how you prove the bridge is yours.' : 'Marquee → Settings → Integrations (or Security → API tokens) → new token, labelled “Stremio”.'}</p>`;
 
-	const stremioKey = `
+	const manualKeyInput = `
 <label for="stremioAuthKey">Stremio auth key</label>
-<input id="stremioAuthKey" name="stremioAuthKey" type="password"${paired ? '' : ' required'}
- autocomplete="off" spellcheck="false">
+<input id="stremioAuthKey" name="stremioAuthKey" type="password" autocomplete="off" spellcheck="false">
 ${paired ? '<p class="hint">Leave it blank to keep the key this bridge already uses.</p>' : ''}
-<details>
-<summary>Where do I find the Stremio auth key?</summary>
-<p>Stremio on the web → DevTools → Application → Local Storage → <code class="inline">authKey</code>.</p>
-</details>`;
+<p class="hint">In Stremio Web (<code class="inline">web.stremio.com</code>), run <code class="inline">JSON.parse(localStorage.getItem("profile")).auth.key</code> in the browser console.</p>`;
+
+	const linkSection = linkSession
+		? `<p><strong>Step 1:</strong> Approve this connection in Stremio (opens in a new tab):</p>
+<a class="button" href="${escapeHtml(linkSession.link)}" target="_blank" rel="noopener noreferrer">Approve on Stremio (code ${escapeHtml(linkSession.code)})</a>
+<p class="hint">After approving in Stremio, enter your Marquee API token below and click ${paired ? 'Save' : 'Connect'}.</p>`
+		: '';
+
+	const linkHidden = linkSession
+		? `<input type="hidden" name="linkCode" value="${escapeHtml(linkSession.code)}">`
+		: '';
 
 	// Two “start a new bridge” sentences on one screen read as a stutter, and the rejected banner
 	// has already given that advice.
@@ -223,20 +231,42 @@ ${paired ? '<p class="hint">Leave it blank to keep the key this bridge already u
 			: 'Pairing a different Marquee account needs a new bridge — a handle can only be changed by whoever holds its token. '
 	}Bridge <code class="inline">${escapeHtml(handle)}</code></p>`;
 
-	// One form, one token: the submitting button names the action, and the token field is the proof
-	// for both. A second copy of the same input is what made this page read as a rendering bug.
+	// One form, one token on paired handles: the submitting button names the action, and the token
+	// field is the proof for all actions.
 	const body = paired
-		? `${rejected}${intro}
+		? `${rejected}${intro}${linkSection}
 <form method="post">
-${token}${stremioKey}
+${linkHidden}${token}
+<details>
+<summary>${linkSession ? 'Or paste a Stremio auth key manually' : 'Stremio auth key (optional)'}</summary>
+${manualKeyInput}
+</details>
 <button type="submit">Save</button>
+<button type="submit" class="secondary" formnovalidate name="action" value="start-link">${linkSession ? 'Generate a new Stremio code' : 'Authorize a new Stremio key'}</button>
 <button type="submit" class="secondary" name="action" value="unpair">Disconnect this bridge</button>
 </form>
 ${bridge}`
-		: `${intro}
+		: linkSession
+			? `${intro}${linkSection}
 <form method="post">
-${token}${stremioKey}
+${linkHidden}${token}
 <button type="submit">Connect</button>
+<button type="submit" class="secondary" formnovalidate name="action" value="start-link">Generate a new Stremio code</button>
+</form>
+${bridge}`
+			: `${intro}
+<form method="post">
+<input type="hidden" name="action" value="start-link">
+<button type="submit">Authorize with Stremio</button>
+</form>
+<p class="hint">Generates a one-click Stremio sign-in link — no DevTools required.</p>
+<form method="post">
+${token}
+<details>
+<summary>Or paste a Stremio auth key manually</summary>
+${manualKeyInput}
+</details>
+<button type="submit" class="secondary">Connect</button>
 </form>
 ${bridge}`;
 

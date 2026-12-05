@@ -9,6 +9,8 @@
  */
 
 const REQUEST_TIMEOUT_MS = 10_000;
+export const STREMIO_LINK_API_URL = 'https://link.stremio.com/api/v2';
+const LINK_CODE_PATTERN = /^[A-Za-z0-9]{4,16}$/;
 
 /** One request writes at most this many items. The write API documents no ceiling; a batch does. */
 const PUT_ITEMS_MAX = 50;
@@ -186,4 +188,118 @@ async function call(
 	}
 
 	return envelope.result;
+}
+
+export interface StremioLinkSession {
+	code: string;
+	link: string;
+}
+
+/** Starts a Stremio device/browser linking session via `link.stremio.com/api/v2/create`. */
+export async function createLinkCode(
+	options: { linkApi?: string; fetchImpl?: typeof fetch } = {}
+): Promise<StremioLinkSession> {
+	const linkApi = options.linkApi ?? STREMIO_LINK_API_URL;
+	const fetchImpl = options.fetchImpl ?? fetch;
+
+	let response: Response;
+	try {
+		response = await fetchImpl(`${linkApi}/create?type=Create`, {
+			method: 'GET',
+			redirect: 'manual',
+			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+		});
+	} catch (thrown) {
+		throw new StremioError(
+			0,
+			`could not reach Stremio (${thrown instanceof Error ? thrown.name : 'unknown error'})`
+		);
+	}
+
+	const envelope = (await response.json().catch(() => null)) as {
+		result?: { code?: unknown; link?: unknown };
+		error?: { code?: unknown; message?: unknown };
+	} | null;
+
+	if (envelope?.error) {
+		throw new StremioError(
+			typeof envelope.error.code === 'number' ? envelope.error.code : -1,
+			typeof envelope.error.message === 'string' && envelope.error.message !== ''
+				? envelope.error.message
+				: 'Stremio refused the request'
+		);
+	}
+	if (!response.ok)
+		throw new StremioError(response.status, `Stremio answered HTTP ${response.status}`);
+
+	const code = envelope?.result?.code;
+	const link = envelope?.result?.link;
+	if (typeof code !== 'string' || !LINK_CODE_PATTERN.test(code) || typeof link !== 'string') {
+		throw new StremioError(-1, 'Stremio answered in a shape we do not recognise');
+	}
+
+	let parsedLink: URL;
+	try {
+		parsedLink = new URL(link);
+	} catch {
+		throw new StremioError(-1, 'Stremio returned an invalid authorization link');
+	}
+	const expectedOrigin = new URL(linkApi).origin;
+	if (parsedLink.protocol !== 'https:' || parsedLink.origin !== expectedOrigin) {
+		throw new StremioError(-1, 'Stremio returned an untrusted authorization link');
+	}
+
+	return { code, link: parsedLink.toString() };
+}
+
+/** Polls a Stremio link code once to exchange browser approval for an `authKey`. */
+export async function readLinkCode(
+	code: string,
+	options: { linkApi?: string; fetchImpl?: typeof fetch } = {}
+): Promise<{ status: 'ok'; authKey: string } | { status: 'pending' }> {
+	if (!LINK_CODE_PATTERN.test(code)) {
+		throw new StremioError(-1, 'Invalid Stremio link code');
+	}
+
+	const linkApi = options.linkApi ?? STREMIO_LINK_API_URL;
+	const fetchImpl = options.fetchImpl ?? fetch;
+
+	let response: Response;
+	try {
+		response = await fetchImpl(`${linkApi}/read?type=Read&code=${encodeURIComponent(code)}`, {
+			method: 'GET',
+			redirect: 'manual',
+			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+		});
+	} catch (thrown) {
+		throw new StremioError(
+			0,
+			`could not reach Stremio (${thrown instanceof Error ? thrown.name : 'unknown error'})`
+		);
+	}
+
+	const envelope = (await response.json().catch(() => null)) as {
+		result?: { authKey?: unknown };
+		error?: { code?: unknown; message?: unknown };
+	} | null;
+
+	// Stremio returns code 101 ("Invalid or expired token") until the browser session approves the code.
+	if (envelope?.error) {
+		if (envelope.error.code === 101) return { status: 'pending' };
+		throw new StremioError(
+			typeof envelope.error.code === 'number' ? envelope.error.code : -1,
+			typeof envelope.error.message === 'string' && envelope.error.message !== ''
+				? envelope.error.message
+				: 'Stremio refused the request'
+		);
+	}
+	if (!response.ok)
+		throw new StremioError(response.status, `Stremio answered HTTP ${response.status}`);
+
+	const authKey = envelope?.result?.authKey;
+	if (typeof authKey === 'string' && authKey.length > 0) {
+		return { status: 'ok', authKey };
+	}
+
+	throw new StremioError(-1, 'Stremio answered in a shape we do not recognise');
 }
