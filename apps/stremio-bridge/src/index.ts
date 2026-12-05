@@ -195,9 +195,10 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 
 	const origin = request.headers.get('origin');
 	const fetchSite = request.headers.get('sec-fetch-site');
+	const sameOriginNull = origin === 'null' && fetchSite === 'same-origin';
 	if (
 		origin !== null
-			? origin !== url.origin
+			? origin !== url.origin && !sameOriginNull
 			: fetchSite !== null && fetchSite !== 'same-origin' && fetchSite !== 'none'
 	) {
 		return new Response('Forbidden', { status: 403, headers: SECURITY_HEADERS });
