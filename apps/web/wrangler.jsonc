@@ -9,6 +9,9 @@
 	},
 	"workers_dev": false,
 	"preview_urls": true,
+	"vars": {
+		"STREMIO_BRIDGE_URL": "https://stremio.marquee.paulbujor.net"
+	},
 	"ratelimits": [
 		{
 			"name": "PUBLIC_SHARE_LIMITER",
@@ -116,7 +119,8 @@
 		],
 		"vars": {
 			"PREVIEW_NOINDEX": "1",
-			"PREVIEW_COOKIE_DOMAIN": ".preview.marquee.paulbujor.net"
+			"PREVIEW_COOKIE_DOMAIN": ".preview.marquee.paulbujor.net",
+			"STREMIO_BRIDGE_URL": "https://stremio.marquee.paulbujor.net"
 		},
 		"queues": {
 			"producers": [
