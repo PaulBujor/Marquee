@@ -5,6 +5,12 @@
 	"main": "src/index.ts",
 	"workers_dev": false,
 	"preview_urls": false,
+	"routes": [
+		{
+			"pattern": "stremio.marquee.paulbujor.net",
+			"custom_domain": true
+		}
+	],
 	"ratelimits": [
 		{
 			"name": "CONFIGURE_LIMITER",
