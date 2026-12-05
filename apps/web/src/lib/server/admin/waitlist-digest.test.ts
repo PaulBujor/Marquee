@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { chunkBySize } from '#lib/server/db/chunk.js';
 import { createTestDb } from '#lib/server/db/test-db.js';
 import { notificationLog, users } from '#lib/server/db/schema.js';
 import { sendWaitlistDigest } from './waitlist-digest.js';
@@ -115,7 +116,9 @@ describe('sendWaitlistDigest', () => {
 			status: 'pending' as const,
 			role: 'user' as const
 		}));
-		await db.insert(users).values(pendingUsers);
+		for (const chunk of chunkBySize(pendingUsers, 10)) {
+			await db.insert(users).values(chunk);
+		}
 
 		const first = await sendWaitlistDigest(db, env);
 		expect(first).toMatchObject({ pending: 120, admins: 1, sent: 1, skipped: 0 });

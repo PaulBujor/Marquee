@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
+import { chunkBySize } from '#lib/server/db/chunk.js';
 import { createTestDb } from '#lib/server/db/test-db.js';
 import {
 	episodes,
@@ -707,7 +708,9 @@ describe('sendNewReleaseDigest', () => {
 			deviceId: `dev-${i}`,
 			timezone: `Fallback/Zone-${i}`
 		}));
-		await db.insert(pushSubscriptions).values(subRows);
+		for (const chunk of chunkBySize(subRows, 8)) {
+			await db.insert(pushSubscriptions).values(chunk);
+		}
 
 		const { sender } = fakeSender();
 		// 09:00 UTC makes every unrecognised timezone (which falls back to UTC) due simultaneously.
@@ -774,36 +777,40 @@ describe('sendNewReleaseDigest', () => {
 			email: `cap-${i}@x.com`,
 			status: 'enabled' as const
 		}));
-		await db.insert(users).values(extraUsers);
-		await db.insert(pushSubscriptions).values(
-			extraUsers.map((u, i) => ({
-				userId: u.id,
-				endpoint: `https://push.example/cap-${i}`,
-				p256dh: 'p256',
-				auth: 'authsecret',
-				deviceId: `dev-${i}`,
-				timezone: MADRID,
-				createdAt: NOW,
-				lastUsedAt: NOW
-			}))
-		);
+		for (const chunk of chunkBySize(extraUsers, 8)) {
+			await db.insert(users).values(chunk);
+		}
+		const subRows = extraUsers.map((u, i) => ({
+			userId: u.id,
+			endpoint: `https://push.example/cap-${i}`,
+			p256dh: 'p256',
+			auth: 'authsecret',
+			deviceId: `dev-${i}`,
+			timezone: MADRID,
+			createdAt: NOW,
+			lastUsedAt: NOW
+		}));
+		for (const chunk of chunkBySize(subRows, 8)) {
+			await db.insert(pushSubscriptions).values(chunk);
+		}
 		await db
 			.insert(media)
 			.values({ id: SHOW, type: 'show', title: 'Breaking Bad', externalId: 'show/1396' });
-		await db.insert(events).values(
-			extraUsers.map((u, i) => ({
-				id: `evt-cap-${i}`,
-				userId: u.id,
-				sequence: 1,
-				type: 'tracking.added' as const,
-				entityId: SHOW,
-				payload: { status: 'watching' as const },
-				deviceId: 'bridge',
-				origin: 'api' as const,
-				clientCreatedAt: NOW.getTime(),
-				serverReceivedAt: NOW
-			}))
-		);
+		const eventRows = extraUsers.map((u, i) => ({
+			id: `evt-cap-${i}`,
+			userId: u.id,
+			sequence: 1,
+			type: 'tracking.added' as const,
+			entityId: SHOW,
+			payload: { status: 'watching' as const },
+			deviceId: 'bridge',
+			origin: 'api' as const,
+			clientCreatedAt: NOW.getTime(),
+			serverReceivedAt: NOW
+		}));
+		for (const chunk of chunkBySize(eventRows, 8)) {
+			await db.insert(events).values(chunk);
+		}
 
 		const { sender, calls } = fakeSender();
 		const result = await sendNewReleaseDigest(db, {} as Env, NOW, sender);
