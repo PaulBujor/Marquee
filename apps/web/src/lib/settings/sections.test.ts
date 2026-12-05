@@ -36,6 +36,7 @@ describe('settings sections', () => {
 	it('summarises nothing for rows whose state needs a request', () => {
 		const state = { email: 'reader@example.com', notificationsSubscribed: false };
 		expect(sectionSummary('security', state)).toBeNull();
+		expect(sectionSummary('integrations', state)).toBeNull();
 		expect(sectionSummary('data', state)).toBeNull();
 		expect(sectionSummary('appearance', state)).toBeNull();
 	});

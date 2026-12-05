@@ -15,3 +15,6 @@ SMTP_PORT=1025
 # From address for outgoing mail. In production this MUST be a Resend-verified
 # sender (unverified domains -> Resend 403). Locally Mailpit accepts anything.
 EMAIL_FROM=Marquee <dev@marquee.local>
+
+# Optional local/staging Stremio bridge URL opened from Settings -> Integrations.
+# STREMIO_BRIDGE_URL=http://127.0.0.1:8787

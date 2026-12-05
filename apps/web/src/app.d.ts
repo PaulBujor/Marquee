@@ -21,6 +21,8 @@ declare global {
 		// Set only on Worker Previews, to keep them out of search results.
 		PREVIEW_NOINDEX?: string;
 		PREVIEW_COOKIE_DOMAIN?: string;
+		// Base URL of the deployed Stremio bridge Worker (defaults to production custom domain).
+		STREMIO_BRIDGE_URL?: string;
 	}
 
 	namespace App {

@@ -10,6 +10,7 @@
 	import BellIcon from '@lucide/svelte/icons/bell';
 	import DatabaseIcon from '@lucide/svelte/icons/database';
 	import PaletteIcon from '@lucide/svelte/icons/palette';
+	import PlugIcon from '@lucide/svelte/icons/plug';
 	import ShieldCheckIcon from '@lucide/svelte/icons/shield-check';
 	import UserIcon from '@lucide/svelte/icons/user';
 	import type { Component } from 'svelte';
@@ -19,6 +20,7 @@
 	const ICONS: Record<string, Component> = {
 		account: UserIcon,
 		security: ShieldCheckIcon,
+		integrations: PlugIcon,
 		notifications: BellIcon,
 		data: DatabaseIcon,
 		appearance: PaletteIcon
