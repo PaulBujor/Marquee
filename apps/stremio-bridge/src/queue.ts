@@ -16,7 +16,7 @@ import {
 } from './bridges';
 import { type EpisodeIntent, type Intent, toIntent } from './intent';
 import { MARQUEE_INTERNAL, isDeadToken, trace } from './marquee';
-import { nudgeRoom } from './nudge';
+import { deliverToRoom } from './nudge';
 
 /** One parsed Stremio action, on its way to Marquee. */
 export interface InboundMessage {
@@ -54,46 +54,47 @@ interface BatchResult {
 	failed?: { code?: string; reason?: string }[];
 }
 
-/**
- * Applies one message. `retry` is reserved for failures that can resolve themselves: a rate limit,
- * an upstream outage, a network error. Anything else — a dead token, an id nobody can resolve, a
- * request Marquee refuses — is `ack`, because a retry would only repeat the same answer.
- */
-export async function deliver(env: Env, body: InboundMessage | null | undefined): Promise<Outcome> {
+function isValidInboundBody(body: InboundMessage | null | undefined): body is InboundMessage {
 	// The queue is a trust boundary. The route validates before enqueueing, but a body arrives
 	// typed rather than checked, and a second producer will not inherit that discipline.
-	if (
-		!body ||
-		typeof body.handle !== 'string' ||
-		!isHandle(body.handle) ||
-		(body.type !== 'movie' && body.type !== 'show') ||
-		!isImdbId(body.id) ||
-		!isAddonAction(body.action) ||
+	return Boolean(
+		body &&
+		typeof body.handle === 'string' &&
+		isHandle(body.handle) &&
+		(body.type === 'movie' || body.type === 'show') &&
+		isImdbId(body.id) &&
+		isAddonAction(body.action) &&
 		// Checked here so a malformed list is a dropped message rather than a throw inside toIntent.
-		!Array.isArray(body.videoIds) ||
-		!body.videoIds.every((id) => typeof id === 'string')
-	) {
-		console.warn('[queue] malformed message, dropping');
-		return 'ack';
-	}
+		Array.isArray(body.videoIds) &&
+		body.videoIds.every((id) => typeof id === 'string')
+	);
+}
 
+/**
+ * Applies one message directly against Marquee (invoked inside `HandleRoom.deliverInbound` so it
+ * serializes with reconcile alarms). Returns the queue outcome and applied batch count.
+ */
+export async function applyInbound(
+	env: Env,
+	body: InboundMessage
+): Promise<{ outcome: Outcome; applied: number }> {
 	const handle = shortHandle(body.handle);
-	const bridge = await readBridge(env.BRIDGES, body.handle);
+	const bridge = await readBridge(env.BRIDGES, body.handle, env.BRIDGE_KV_KEY);
 	// Unpaired or rotated away: there is no longer anyone to write for, and no one to tell.
 	if (!bridge) {
 		console.log(`[queue] ${handle} is not paired, dropping`);
-		return 'ack';
+		return { outcome: 'ack', applied: 0 };
 	}
 
 	if (body.pairedAt !== bridge.createdAt) {
 		console.warn(`[queue] ${handle} ${body.id} came from an earlier pairing, dropping`);
-		return 'ack';
+		return { outcome: 'ack', applied: 0 };
 	}
 
 	const intent = toIntent(body);
 	if (!intent) {
 		console.warn(`[queue] ${handle} ${body.id} ${body.action} names nothing to change`);
-		return 'ack';
+		return { outcome: 'ack', applied: 0 };
 	}
 
 	let applied = 0;
@@ -101,11 +102,11 @@ export async function deliver(env: Env, body: InboundMessage | null | undefined)
 	for (const part of chunk(intent)) {
 		const delivery = await post(env, bridge, body, part);
 
-		if (delivery === 'retry') return 'retry';
+		if (delivery === 'retry') return { outcome: 'retry', applied };
 		if (delivery === 'unauthenticated') {
-			await markAuthFailed(env.BRIDGES, body.handle, bridge);
+			await markAuthFailed(env.BRIDGES, body.handle, bridge, env.BRIDGE_KV_KEY);
 			console.error(`[queue] ${handle} Marquee rejected the token; re-pair the bridge`);
-			return 'ack';
+			return { outcome: 'ack', applied: 0 };
 		}
 		// The chunks are independent: one refusal is no reason to abandon the rest, and the count
 		// is what makes a partial application visible instead of looking like a clean success.
@@ -118,18 +119,28 @@ export async function deliver(env: Env, body: InboundMessage | null | undefined)
 	}
 
 	// Back in business: a bridge that is working must not keep advertising an old rejection.
-	if (bridge.authFailedAt) await clearAuthFailed(env.BRIDGES, body.handle, bridge);
-
-	// Only something Marquee actually wrote is a reason to reconcile: a refusal changed nothing,
-	// and a delivery that is going to be retried has not written anything yet either.
-	if (applied > 0) await nudgeRoom(env.HANDLE_ROOM, body.handle);
+	if (bridge.authFailedAt)
+		await clearAuthFailed(env.BRIDGES, body.handle, bridge, env.BRIDGE_KV_KEY);
 
 	console.log(
 		`[queue] ${handle} ${body.id} ${body.action}: ${applied} request(s) applied${
 			refused > 0 ? `, ${refused} refused` : ''
 		}`
 	);
-	return 'ack';
+	return { outcome: 'ack', applied };
+}
+
+/**
+ * Validates and routes an inbound queue message through the handle's Durable Object so delayed
+ * retries serialize with reconcile passes and never overwrite newer reconciled state.
+ */
+export async function deliver(env: Env, body: InboundMessage | null | undefined): Promise<Outcome> {
+	if (!isValidInboundBody(body)) {
+		console.warn('[queue] malformed message, dropping');
+		return 'ack';
+	}
+
+	return deliverToRoom(env.HANDLE_ROOM, body);
 }
 
 /**

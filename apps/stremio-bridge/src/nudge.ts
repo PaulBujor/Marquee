@@ -1,5 +1,6 @@
 import { shortHandle } from './bridges';
 import type { HandleRoom } from './handle-room';
+import type { InboundMessage, Outcome } from './queue';
 
 /**
  * Nudges a handle's room, best effort by contract: the queue message that asked for it has already
@@ -32,5 +33,20 @@ export async function resetRoom(
 		console.warn(
 			`[room] ${shortHandle(handle)} reset failed (${error instanceof Error ? error.name : 'unknown error'})`
 		);
+	}
+}
+
+/** Routes inbound delivery through the handle's Durable Object so retries serialize with reconcile passes. */
+export async function deliverToRoom(
+	rooms: DurableObjectNamespace<HandleRoom>,
+	body: InboundMessage
+): Promise<Outcome> {
+	try {
+		return await rooms.get(rooms.idFromName(body.handle)).deliverInbound(body);
+	} catch (error) {
+		console.warn(
+			`[room] ${shortHandle(body.handle)} deliverInbound failed (${error instanceof Error ? error.name : 'unknown error'})`
+		);
+		return 'retry';
 	}
 }

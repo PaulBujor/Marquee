@@ -829,3 +829,81 @@ describe('the snapshot', () => {
 		expect(values.has(`ordering:${ids[129]}`)).toBe(false);
 	});
 });
+
+describe('inbound queue serialization', () => {
+	it('serializes deliverInbound behind an active alarm and drops retries older than lastRunAt', async () => {
+		let releaseAlarm!: () => void;
+		const alarmPaused = new Promise<void>((resolve) => {
+			releaseAlarm = resolve;
+		});
+		let hitSyncState!: () => void;
+		const inAlarm = new Promise<void>((resolve) => {
+			hitSyncState = resolve;
+		});
+
+		const order: string[] = [];
+		let firstCall = true;
+		const upstream = upstreams({
+			onCall: async () => {
+				if (firstCall) {
+					firstCall = false;
+					hitSyncState();
+					await alarmPaused;
+					order.push('alarm-finished-call');
+				} else {
+					order.push('followup-call');
+				}
+			}
+		});
+		const { room: handle, values } = room({ marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		const alarmDone = handle.alarm().then(() => order.push('alarm-done'));
+		await inAlarm;
+
+		const inboundPromise = handle
+			.deliverInbound({
+				handle: HANDLE,
+				pairedAt: record.createdAt,
+				type: 'movie',
+				id: 'tt0133093',
+				action: 'watched',
+				videoIds: [],
+				receivedAt: new Date(Date.now() + 60_000).toISOString()
+			})
+			.then((outcome) => {
+				order.push(`inbound-${outcome}`);
+				return outcome;
+			});
+
+		// Queue deliverInbound behind the mutex before letting alarm proceed.
+		await Promise.resolve();
+		await Promise.resolve();
+		expect(order).toEqual([]);
+
+		releaseAlarm();
+		await alarmDone;
+		expect(await inboundPromise).toBe('ack');
+
+		// Alarm finished completely before deliverInbound entered and ran.
+		const alarmDoneIdx = order.indexOf('alarm-done');
+		const inboundAckIdx = order.indexOf('inbound-ack');
+		expect(alarmDoneIdx).toBeGreaterThanOrEqual(0);
+		expect(inboundAckIdx).toBeGreaterThan(alarmDoneIdx);
+		expect(values.get('force-pass')).toBe(true);
+
+		// A delayed retry whose receivedAt predates lastRunAt is acked without mutating Marquee.
+		const postCountBefore = upstream.asked.filter((c) => c.method === 'POST').length;
+		const staleOutcome = await handle.deliverInbound({
+			handle: HANDLE,
+			pairedAt: record.createdAt,
+			type: 'movie',
+			id: 'tt0133093',
+			action: 'unwatched',
+			videoIds: [],
+			receivedAt: '2020-01-01T00:00:00.000Z'
+		});
+		expect(staleOutcome).toBe('ack');
+		expect(upstream.asked.filter((c) => c.method === 'POST')).toHaveLength(postCountBefore);
+	});
+});

@@ -1,4 +1,5 @@
 import type { HandleRoom } from '../handle-room';
+import type { InboundMessage, Outcome } from '../queue';
 
 export const DO_MAX_DELETE_KEYS = 128;
 export const DO_MAX_VALUE_BYTES = 2 * 1024 * 1024;
@@ -68,13 +69,17 @@ export function fakeStorage(options: { maxDeleteKeys?: number; maxValueBytes?: n
  * handle standing in for the opaque id, so what was nudged is assertable. Optionally broken, to
  * prove the nudge is best-effort.
  */
-export function fakeRooms(options: { fail?: boolean } = {}): {
+export function fakeRooms(options: { fail?: boolean; failDeliver?: boolean } = {}): {
 	binding: DurableObjectNamespace<HandleRoom>;
 	nudged: string[];
 	reset: string[];
+	delivered: InboundMessage[];
+	setDeliver: (handler: (body: InboundMessage) => Promise<Outcome>) => void;
 } {
 	const nudged: string[] = [];
 	const reset: string[] = [];
+	const delivered: InboundMessage[] = [];
+	let deliverHandler: ((body: InboundMessage) => Promise<Outcome>) | null = null;
 
 	// SAFETY: nothing in src/ reaches a stub's other methods; `fetch` exists only so the shape is
 	// recognisably a stub.
@@ -89,9 +94,23 @@ export function fakeRooms(options: { fail?: boolean } = {}): {
 				if (options.fail) throw new Error('room unavailable');
 				reset.push(id);
 			},
+			deliverInbound: async (body: InboundMessage): Promise<Outcome> => {
+				if (options.fail || options.failDeliver) throw new Error('room unavailable');
+				delivered.push(body);
+				if (deliverHandler) return deliverHandler(body);
+				return 'ack';
+			},
 			fetch: async () => new Response('Not found', { status: 404 })
 		})
 	} as unknown as DurableObjectNamespace<HandleRoom>;
 
-	return { binding, nudged, reset };
+	return {
+		binding,
+		nudged,
+		reset,
+		delivered,
+		setDeliver(handler) {
+			deliverHandler = handler;
+		}
+	};
 }

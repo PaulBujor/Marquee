@@ -24,6 +24,7 @@ import { pair, renderForm, renderResult } from './configure';
 import { nudgeRoom, resetRoom } from './nudge';
 import { type InboundMessage, consume } from './queue';
 import { readRoomStatus } from './room-status';
+import { STREMIO_LINK_API_URL, StremioError, createLinkCode, readLinkCode } from './stremio';
 
 /** The Durable Object class the binding points at; the runtime instantiates it per handle. */
 export { HandleRoom } from './handle-room';
@@ -93,7 +94,7 @@ export default {
 
 		// Unpaired is indistinguishable from unknown: the handle is the only credential here, so
 		// answering differently would confirm that a guessed handle exists.
-		const bridge = await readBridge(env.BRIDGES, handle);
+		const bridge = await readBridge(env.BRIDGES, handle, env.BRIDGE_KV_KEY);
 		if (!bridge) return notFound();
 
 		// A pure function of the handle, so it can be cached — private, because the id embeds the
@@ -185,7 +186,7 @@ function normalizeIpKey(request: Request): string | null {
 }
 
 async function configure(request: Request, env: Env, url: URL, handle: string): Promise<Response> {
-	const existing = await readBridge(env.BRIDGES, handle);
+	const existing = await readBridge(env.BRIDGES, handle, env.BRIDGE_KV_KEY);
 	// A rejected token is the one state the user has to act on, and this page is where they learn it.
 	const state = { paired: Boolean(existing), authFailedAt: existing?.authFailedAt };
 
@@ -222,15 +223,37 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 		return typeof value === 'string' ? value.trim() : '';
 	};
 
-	const marqueeToken = field('marqueeToken');
-	// A paired bridge already holds a Stremio key: leaving the box empty keeps it, so re-keying a
-	// bridge never sends the user off to dig that key out again.
-	const stremioAuthKey = field('stremioAuthKey') || existing?.stremioAuthKey || '';
 	const action = field('action');
+	const linkCode = field('linkCode');
+	const pendingLinkSession =
+		linkCode && /^[A-Za-z0-9]{4,16}$/.test(linkCode)
+			? { code: linkCode, link: `${new URL(STREMIO_LINK_API_URL).origin}/${linkCode}` }
+			: undefined;
+
+	if (action === 'start-link') {
+		try {
+			const linkSession = await createLinkCode({ linkApi: STREMIO_LINK_API_URL });
+			return renderForm(handle, { ...state, linkSession });
+		} catch {
+			return renderForm(handle, {
+				...state,
+				status: 502,
+				error: {
+					field: 'stremioAuthKey',
+					message:
+						'Could not start Stremio authorization. Try again or paste your auth key manually.'
+				}
+			});
+		}
+	}
+
+	const marqueeToken = field('marqueeToken');
+	const manualStremioKey = field('stremioAuthKey');
 
 	if (!marqueeToken)
 		return renderForm(handle, {
 			...state,
+			linkSession: pendingLinkSession,
 			error: { field: 'marqueeToken', message: 'The Marquee token is required.' }
 		});
 
@@ -239,6 +262,7 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 	if (existing && !(await tokensMatch(marqueeToken, existing.marqueeToken)))
 		return renderForm(handle, {
 			...state,
+			linkSession: pendingLinkSession,
 			status: 409,
 			error: {
 				field: 'marqueeToken',
@@ -251,6 +275,40 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 		await resetRoom(env.HANDLE_ROOM, handle);
 		return renderResult(url.host, handle, { unpaired: true });
 	}
+
+	let stremioAuthKey = manualStremioKey;
+	if (!stremioAuthKey && linkCode) {
+		try {
+			const linkResult = await readLinkCode(linkCode, { linkApi: STREMIO_LINK_API_URL });
+			if (linkResult.status === 'pending') {
+				return renderForm(handle, {
+					...state,
+					linkSession: pendingLinkSession,
+					error: {
+						field: 'stremioAuthKey',
+						message:
+							'Stremio approval is still pending. Approve the link in Stremio, then click Connect again.'
+					}
+				});
+			}
+			stremioAuthKey = linkResult.authKey;
+		} catch (thrown) {
+			return renderForm(handle, {
+				...state,
+				linkSession: pendingLinkSession,
+				error: {
+					field: 'stremioAuthKey',
+					message:
+						thrown instanceof StremioError && thrown.code !== 0
+							? `Stremio answered: ${thrown.message}. Generate a new code and try again.`
+							: 'Could not reach Stremio to finish authorization. Try again in a moment.'
+				}
+			});
+		}
+	}
+
+	// A paired bridge already holds a key: leaving both manual key and link code empty keeps it.
+	if (!stremioAuthKey) stremioAuthKey = existing?.stremioAuthKey || '';
 
 	if (!stremioAuthKey)
 		return renderForm(handle, {
@@ -272,17 +330,23 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 	if (!result.ok)
 		return renderForm(handle, {
 			...state,
+			linkSession: pendingLinkSession,
 			error: { field: result.field, message: result.message }
 		});
 
 	// A same-owner rotation keeps the pairing's identity: `createdAt` is what a queued message is
 	// checked against, so minting a new one would drop every message already in flight for no
 	// security gain — the token that proves ownership is unchanged.
-	await writeBridge(env.BRIDGES, handle, {
-		...result.record,
-		createdAt: existing?.createdAt ?? result.record.createdAt,
-		updatedAt: new Date().toISOString()
-	});
+	await writeBridge(
+		env.BRIDGES,
+		handle,
+		{
+			...result.record,
+			createdAt: existing?.createdAt ?? result.record.createdAt,
+			updatedAt: new Date().toISOString()
+		},
+		env.BRIDGE_KV_KEY
+	);
 
 	// A freshly paired bridge has never been reconciled, and waiting for the next Stremio event
 	// would leave it empty until the user happened to click something.
