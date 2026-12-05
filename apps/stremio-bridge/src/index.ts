@@ -20,11 +20,10 @@ import {
 	shortHandle,
 	writeBridge
 } from './bridges';
-import { pair, renderForm, renderResult } from './configure';
+import { pair, renderConfigureScript, renderForm, renderResult } from './configure';
 import { nudgeRoom, resetRoom } from './nudge';
 import { type InboundMessage, consume } from './queue';
 import { readRoomStatus } from './room-status';
-import { STREMIO_LINK_API_URL, StremioError, createLinkCode, readLinkCode } from './stremio';
 
 /** The Durable Object class the binding points at; the runtime instantiates it per handle. */
 export { HandleRoom } from './handle-room';
@@ -71,6 +70,10 @@ export default {
 			if (request.method !== 'GET' && request.method !== 'HEAD')
 				return methodNotAllowed('GET, HEAD, OPTIONS');
 			return health(env, request.method === 'HEAD');
+		}
+		if (url.pathname === '/configure.js') {
+			if (request.method !== 'GET') return methodNotAllowed('GET, OPTIONS');
+			return renderConfigureScript();
 		}
 
 		const segments = url.pathname.split('/').filter(Boolean);
@@ -225,36 +228,12 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 	};
 
 	const action = field('action');
-	const linkCode = field('linkCode');
-	const pendingLinkSession =
-		linkCode && /^[A-Za-z0-9]{4,16}$/.test(linkCode)
-			? { code: linkCode, link: `${new URL(STREMIO_LINK_API_URL).origin}/${linkCode}` }
-			: undefined;
-
-	if (action === 'start-link') {
-		try {
-			const linkSession = await createLinkCode({ linkApi: STREMIO_LINK_API_URL });
-			return renderForm(handle, { ...state, linkSession });
-		} catch {
-			return renderForm(handle, {
-				...state,
-				status: 502,
-				error: {
-					field: 'stremioAuthKey',
-					message:
-						'Could not start Stremio authorization. Try again or paste your auth key manually.'
-				}
-			});
-		}
-	}
-
 	const marqueeToken = field('marqueeToken');
 	const manualStremioKey = field('stremioAuthKey');
 
 	if (!marqueeToken)
 		return renderForm(handle, {
 			...state,
-			linkSession: pendingLinkSession,
 			error: { field: 'marqueeToken', message: 'The Marquee token is required.' }
 		});
 
@@ -263,7 +242,6 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 	if (existing && !(await tokensMatch(marqueeToken, existing.marqueeToken)))
 		return renderForm(handle, {
 			...state,
-			linkSession: pendingLinkSession,
 			status: 409,
 			error: {
 				field: 'marqueeToken',
@@ -277,39 +255,8 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 		return renderResult(url.host, handle, { unpaired: true });
 	}
 
-	let stremioAuthKey = manualStremioKey;
-	if (!stremioAuthKey && linkCode) {
-		try {
-			const linkResult = await readLinkCode(linkCode, { linkApi: STREMIO_LINK_API_URL });
-			if (linkResult.status === 'pending') {
-				return renderForm(handle, {
-					...state,
-					linkSession: pendingLinkSession,
-					error: {
-						field: 'stremioAuthKey',
-						message:
-							'Stremio approval is still pending. Approve the link in Stremio, then click Connect again.'
-					}
-				});
-			}
-			stremioAuthKey = linkResult.authKey;
-		} catch (thrown) {
-			return renderForm(handle, {
-				...state,
-				linkSession: pendingLinkSession,
-				error: {
-					field: 'stremioAuthKey',
-					message:
-						thrown instanceof StremioError && thrown.code !== 0
-							? `Stremio answered: ${thrown.message}. Generate a new code and try again.`
-							: 'Could not reach Stremio to finish authorization. Try again in a moment.'
-				}
-			});
-		}
-	}
-
-	// A paired bridge already holds a key: leaving both manual key and link code empty keeps it.
-	if (!stremioAuthKey) stremioAuthKey = existing?.stremioAuthKey || '';
+	// A paired bridge already holds a key: leaving the field empty keeps it.
+	const stremioAuthKey = manualStremioKey || existing?.stremioAuthKey || '';
 
 	if (!stremioAuthKey)
 		return renderForm(handle, {
@@ -331,7 +278,6 @@ async function configure(request: Request, env: Env, url: URL, handle: string): 
 	if (!result.ok)
 		return renderForm(handle, {
 			...state,
-			linkSession: pendingLinkSession,
 			error: { field: result.field, message: result.message }
 		});
 
