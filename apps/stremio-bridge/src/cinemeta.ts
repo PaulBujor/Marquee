@@ -81,22 +81,63 @@ export async function metaOf(
 	const meta = body?.meta;
 	if (typeof meta?.name !== 'string' || meta.name === '') return { outcome: 'missing' };
 
-	const videos = Array.isArray(meta.videos)
-		? meta.videos
-				.map((video) => (video as { id?: unknown } | null)?.id)
-				.filter((key): key is string => typeof key === 'string' && key !== '')
-		: [];
+	const videos = Array.isArray(meta.videos) ? sortVideos(meta.videos) : [];
 
 	return {
 		outcome: 'found',
 		meta: {
 			name: meta.name,
 			poster: typeof meta.poster === 'string' && meta.poster !== '' ? meta.poster : null,
-			// A bitfield gives each position meaning, so a repeated video would put two bits on one key.
-			// Every other field of a video (`season`, `episode`, …) is irrelevant: the id is the position.
-			videos: [...new Set(videos)]
+			// A bitfield gives each position meaning, so duplicates are dropped after sorting.
+			videos
 		}
 	};
+}
+
+function compareNum(a: number, b: number): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Sorts videos by `(season, episode, released)` to match stremio-core's `watched_bitfield()`
+ * comparator, with missing values sorting first, then deduplicates video ids.
+ */
+function sortVideos(raw: unknown[]): string[] {
+	const entries: { id: string; season: number; episode: number; released: number }[] = [];
+	for (const item of raw) {
+		const video = item as {
+			id?: unknown;
+			season?: unknown;
+			episode?: unknown;
+			number?: unknown;
+			released?: unknown;
+		} | null;
+		if (typeof video?.id !== 'string' || video.id === '') continue;
+
+		const season =
+			typeof video.season === 'number' && Number.isFinite(video.season)
+				? video.season
+				: Number.NEGATIVE_INFINITY;
+		const episode =
+			typeof video.episode === 'number' && Number.isFinite(video.episode)
+				? video.episode
+				: typeof video.number === 'number' && Number.isFinite(video.number)
+					? video.number
+					: Number.NEGATIVE_INFINITY;
+		const releasedMs = typeof video.released === 'string' ? Date.parse(video.released) : Number.NaN;
+		const released = Number.isFinite(releasedMs) ? releasedMs : Number.NEGATIVE_INFINITY;
+
+		entries.push({ id: video.id, season, episode, released });
+	}
+
+	entries.sort(
+		(a, b) =>
+			compareNum(a.season, b.season) ||
+			compareNum(a.episode, b.episode) ||
+			compareNum(a.released, b.released)
+	);
+
+	return [...new Set(entries.map((entry) => entry.id))];
 }
 
 /**

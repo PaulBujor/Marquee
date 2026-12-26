@@ -236,6 +236,13 @@ export async function applyLibraryCommand(
 		emit('tracking.added', { status: addedStatus(implied) });
 	} else if (live && command.status !== undefined && command.status !== current.status) {
 		emit('tracking.status_changed', { status: command.status });
+	} else if (
+		live &&
+		command.status === undefined &&
+		current.status === 'want_to_watch' &&
+		episodeChanges.some((delta) => delta.watched)
+	) {
+		emit('tracking.status_changed', { status: 'watching' });
 	}
 
 	if (command.favorite !== undefined && command.favorite !== (current?.favorite ?? false)) {

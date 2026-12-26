@@ -99,6 +99,44 @@ describe('metaOf', () => {
 
 		expect(lookup.outcome === 'found' && lookup.meta.videos).toEqual(KEYS);
 	});
+
+	it('sorts out-of-order videos by (season, episode, released) to match stremio-core', async () => {
+		const fetchImpl = async () =>
+			Response.json({
+				meta: {
+					id: SERIES,
+					type: 'series',
+					name: 'Breaking Bad',
+					videos: [
+						{ id: `${SERIES}:1:2`, season: 1, episode: 2, released: '2026-01-08T00:00:00Z' },
+						{ id: `${SERIES}:0:1`, season: 0, episode: 1, released: '2026-04-01T00:00:00Z' },
+						{ id: `${SERIES}:1:1`, season: 1, episode: 1, released: '2026-01-01T00:00:00Z' },
+						{ id: `${SERIES}:none-b`, released: '2025-01-02T00:00:00Z' },
+						{ id: `${SERIES}:none-a`, released: '2025-01-01T00:00:00Z' },
+						{
+							id: `${SERIES}:1:1-dup-earlier`,
+							season: 1,
+							episode: 1,
+							released: '2025-12-31T00:00:00Z'
+						},
+						{ id: `${SERIES}:unreleased`, season: 1, episode: 3 },
+						{ id: `${SERIES}:1:1`, season: 1, episode: 1, released: '2026-01-01T00:00:00Z' }
+					]
+				}
+			});
+
+		const lookup = await metaOf({ cinemetaApi: CINEMETA_API_URL, fetchImpl }, 'series', SERIES);
+
+		expect(lookup.outcome === 'found' && lookup.meta.videos).toEqual([
+			`${SERIES}:none-a`,
+			`${SERIES}:none-b`,
+			`${SERIES}:0:1`,
+			`${SERIES}:1:1-dup-earlier`,
+			`${SERIES}:1:1`,
+			`${SERIES}:1:2`,
+			`${SERIES}:unreleased`
+		]);
+	});
 });
 
 const MISS = { at: '2024-01-01T00:00:00.000Z' };

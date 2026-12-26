@@ -29,11 +29,14 @@ export function libraryItem(
 ): LibraryItem {
 	const _id = overrides._id ?? 'tt0133093';
 	const { watched = [], videoId = _id, ...state } = overrides.state ?? {};
+	const type = overrides.type ?? 'movie';
+	const isMovie = type === 'movie';
+	const watchedList = [...watched];
 
 	return {
 		_id,
 		name: 'The Matrix',
-		type: 'movie',
+		type,
 		poster: `https://images.metahub.space/poster/medium/${_id}/img`,
 		posterShape: 'poster',
 		removed: false,
@@ -41,13 +44,19 @@ export function libraryItem(
 		_ctime: '2024-01-01T00:00:00.000Z',
 		_mtime: '2024-01-01T00:00:00.000Z',
 		...overrides,
-		state: {
-			...state,
-			video_id: videoId,
-			// A movie is indexed by its single video; a series with episodes must pass its
-			// episode keys through `state.watched` instead of relying on this default.
-			watched: watchedBitfield([videoId]).encode(watched)
-		}
+		state: isMovie
+			? {
+					timesWatched: watchedList.length > 0 ? 1 : 0,
+					flaggedWatched: watchedList.length > 0 ? 1 : 0,
+					watched: '',
+					...state,
+					video_id: videoId
+				}
+			: {
+					...state,
+					video_id: videoId,
+					watched: watchedBitfield([videoId]).encode(watchedList)
+				}
 	};
 }
 

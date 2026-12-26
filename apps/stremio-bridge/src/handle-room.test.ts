@@ -101,8 +101,9 @@ function upstreams(
 		catalogue,
 		sequence,
 		asked,
-		/** Every read of the library Stremio holds — the call a pass makes and a probe must not. */
-		datastoreReads: () => account.requests.filter((one) => /datastore(Get|Meta)$/.test(one.url))
+		/** Every `datastoreGet` read of the library Stremio holds (probes only call `datastoreMeta`). */
+		datastoreReads: () => account.requests.filter((one) => /datastoreGet$/.test(one.url)),
+		datastoreMetas: () => account.requests.filter((one) => /datastoreMeta$/.test(one.url))
 	};
 }
 
@@ -398,14 +399,82 @@ describe('the probe', () => {
 		asked.filter((one) => one.path === '/api/v1/library');
 
 	// The cheap path, and the reason the interval can be minutes rather than a day: a settled handle
-	// costs one small read, and neither Stremio's library nor Marquee's is touched.
-	it('runs no pass when the sequence has not moved', async () => {
+	// checks both change markers (`sync-state` and `datastoreMeta`), and reads neither library.
+	it('runs no pass when neither Marquee sequence nor Stremio meta moved', async () => {
 		const { room: handle, upstream } = await settled();
 
 		await handle.alarm();
 
 		expect(upstream.asked).toEqual([{ path: '/api/v1/sync-state', method: 'GET' }]);
+		expect(upstream.datastoreMetas()).toHaveLength(1);
 		expect(upstream.datastoreReads()).toHaveLength(0);
+	});
+
+	it('runs a pass and pushes Stremio changes when only Stremio mtime moved', async () => {
+		const initialItem = {
+			...libraryItem({ _id: SERIES, name: 'Breaking Bad', type: 'series' }),
+			_mtime: '2024-01-01T00:00:00.000Z',
+			state: {
+				...libraryItem().state,
+				video_id: KEYS[0],
+				watched: watchedBitfield(KEYS).encode([KEYS[0]])
+			}
+		};
+		const { room: handle, upstream } = await settled({
+			items: [initialItem],
+			entries: [
+				{
+					imdbId: SERIES,
+					tracking: { mediaId: 'media-1', status: 'watching', removed: false },
+					media: { id: 'media-1', type: 'show' },
+					episodes: [{ season: 1, episode: 1, watched: true }]
+				}
+			]
+		});
+
+		// Simulate Stremio playback finishing episode 2 without firing an addon webhook.
+		const updatedItem = {
+			...initialItem,
+			_mtime: '2024-01-02T00:00:00.000Z',
+			state: {
+				...initialItem.state,
+				video_id: KEYS[1],
+				watched: watchedBitfield(KEYS).encode(KEYS)
+			}
+		};
+		await upstream.account.fetch(`${API}/datastorePut`, {
+			method: 'POST',
+			body: JSON.stringify({
+				authKey: record.stremioAuthKey,
+				collection: 'libraryItem',
+				changes: [updatedItem]
+			})
+		});
+		upstream.account.requests.length = 0;
+
+		await handle.alarm();
+
+		// Reused the probe's datastoreMeta without issuing a second one.
+		expect(upstream.datastoreMetas()).toHaveLength(1);
+		expect(upstream.datastoreReads()).toHaveLength(1);
+		expect(libraryReads(upstream.asked).length).toBeGreaterThan(0);
+		expect(
+			upstream.asked.some((one) => one.path === '/api/v1/library' && one.method === 'POST')
+		).toBe(true);
+	});
+
+	it('backs off when datastoreMeta fails during a probe without marking the token dead', async () => {
+		const { room: handle, kv, upstream } = await settled();
+		vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = new URL(input instanceof Request ? input.url : String(input));
+			if (url.pathname.endsWith('/datastoreMeta')) return new Response('boom', { status: 500 });
+			return upstream.fetch(input, init);
+		});
+
+		await handle.alarm();
+
+		expect((await readBridge(kv, HANDLE))?.authFailedAt).toBeUndefined();
+		expect(await statusOf(handle)).toMatchObject({ blocked: null, consecutiveFailures: 1 });
 	});
 
 	it('re-arms on the probe interval after a probe that found nothing', async () => {
@@ -458,7 +527,7 @@ describe('the probe', () => {
 
 		await handle.alarm();
 
-		expect(upstream.datastoreReads().length).toBeGreaterThan(0);
+		expect(upstream.datastoreMetas()).toHaveLength(1);
 		expect(libraryReads(upstream.asked).length).toBeGreaterThan(0);
 		expect(values.get('sequence')).toBe(7);
 		expect(await statusOf(handle)).toMatchObject({ lastCounts: { applied: 1 } });
@@ -485,7 +554,7 @@ describe('the probe', () => {
 		await handle.nudge();
 		await handle.alarm();
 
-		expect(upstream.datastoreReads().length).toBeGreaterThan(0);
+		expect(upstream.datastoreMetas()).toHaveLength(1);
 		expect(libraryReads(upstream.asked).length).toBeGreaterThan(0);
 	});
 
@@ -655,10 +724,33 @@ describe('the change index', () => {
 		vi.stubGlobal('fetch', upstream.fetch);
 
 		await handle.alarm();
-		values.set('stremio-index:meta', { version: 1, chunks: 'nope' });
+		values.set('stremio-index:meta', { version: 2, chunks: 'nope' });
 
 		upstream.account.requests.length = 0;
 		await handle.nudge();
+		await handle.alarm();
+
+		expect(upstream.account.requests).toEqual([
+			{
+				url: `${API}/datastoreMeta`,
+				body: { authKey: record.stremioAuthKey, collection: 'libraryItem' }
+			},
+			{
+				url: `${API}/datastoreGet`,
+				body: { authKey: record.stremioAuthKey, collection: 'libraryItem', all: true }
+			}
+		]);
+	});
+
+	it('reads the whole library when the stored map is a legacy v1 record', async () => {
+		const upstream = upstreams();
+		const { room: handle, values } = room({ marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await handle.alarm();
+		values.set('stremio-index:meta', { version: 1, chunks: 1 });
+
+		upstream.account.requests.length = 0;
 		await handle.alarm();
 
 		expect(upstream.account.requests).toEqual([

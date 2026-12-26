@@ -273,6 +273,121 @@ describe('adopting Stremio', () => {
 
 		expect(result.commands).toEqual([{ type: 'movie', id: 'tt0133093', removed: false }]);
 	});
+
+	it('reads a movie watched via timesWatched even when state.watched is empty or absent', () => {
+		const base = libraryItem({ _id: 'tt0133093' });
+		const emptyWatched = {
+			...base,
+			state: { ...base.state, timesWatched: 1, flaggedWatched: 0, watched: '' }
+		};
+		const missingWatched = {
+			...base,
+			state: {
+				video_id: 'tt0133093',
+				timesWatched: 1,
+				flaggedWatched: 0
+			} as unknown as LibraryItemState
+		};
+
+		for (const item of [emptyWatched, missingWatched]) {
+			const result = plan({ items: [item], videoKeys: {} });
+			expect(result.conflicts).toEqual([]);
+			expect(result.commands).toEqual([
+				{ type: 'movie', id: 'tt0133093', removed: false, status: 'completed' }
+			]);
+		}
+	});
+
+	it('reads a movie watched via flaggedWatched when timesWatched is 0', () => {
+		const base = libraryItem({ _id: 'tt0133093' });
+		const flagged = {
+			...base,
+			state: { ...base.state, timesWatched: 0, flaggedWatched: 1, watched: '' }
+		};
+
+		const result = plan({ items: [flagged], videoKeys: {} });
+
+		expect(result.conflicts).toEqual([]);
+		expect(result.commands).toEqual([
+			{ type: 'movie', id: 'tt0133093', removed: false, status: 'completed' }
+		]);
+	});
+
+	it('pushes timesWatched and flaggedWatched when marking a movie completed from Marquee', () => {
+		const unwatched = libraryItem({ _id: 'tt0133093', state: { timeOffset: 12_000 } });
+		const result = plan({
+			items: [unwatched],
+			entries: [title({ id: 'tt0133093', type: 'movie', watched: ['tt0133093'] })],
+			snapshot: { tt0133093: { removed: false, watched: [] } },
+			videoKeys: {},
+			nowIso: '2026-12-25T18:00:00.000Z'
+		});
+
+		expect(result.puts).toHaveLength(1);
+		expect(result.puts[0]?.state).toMatchObject({
+			watched: '',
+			timesWatched: 1,
+			flaggedWatched: 1,
+			lastWatched: '2026-12-25T18:00:00.000Z',
+			timeOffset: 0
+		});
+		expect(result.snapshot.tt0133093).toEqual({ removed: false, watched: ['tt0133093'] });
+	});
+
+	it('preserves timesWatched greater than 1 on movie puts', () => {
+		const rewatched = libraryItem({
+			_id: 'tt0133093',
+			removed: true,
+			state: { timesWatched: 3, flaggedWatched: 1, lastWatched: '2025-01-01T00:00:00.000Z' }
+		});
+		const result = plan({
+			items: [rewatched],
+			entries: [title({ id: 'tt0133093', type: 'movie', removed: false, watched: ['tt0133093'] })],
+			snapshot: { tt0133093: { removed: true, watched: ['tt0133093'] } },
+			videoKeys: {}
+		});
+
+		expect(result.puts).toHaveLength(1);
+		expect(result.puts[0]?.state).toMatchObject({
+			watched: '',
+			timesWatched: 3,
+			flaggedWatched: 1,
+			lastWatched: '2025-01-01T00:00:00.000Z',
+			timeOffset: 0
+		});
+	});
+
+	it('upgrades a legacy 1-bit movie watched field without conflicting on stremio-changed', () => {
+		const base = libraryItem({ _id: 'tt0133093' });
+		const legacy = {
+			...base,
+			state: {
+				...base.state,
+				timesWatched: 0,
+				flaggedWatched: 0,
+				watched: watchedBitfield(['tt0133093']).encode(['tt0133093'])
+			}
+		};
+
+		const result = plan({
+			items: [legacy],
+			entries: [title({ id: 'tt0133093', type: 'movie', watched: ['tt0133093'] })],
+			snapshot: { tt0133093: { removed: false, watched: ['tt0133093'] } },
+			videoKeys: {},
+			nowIso: '2026-12-25T18:00:00.000Z'
+		});
+
+		expect(result.conflicts).toEqual([]);
+		expect(result.puts).toHaveLength(1);
+		expect(result.puts[0]?.state).toMatchObject({
+			watched: '',
+			timesWatched: 1,
+			flaggedWatched: 1,
+			lastWatched: '2026-12-25T18:00:00.000Z',
+			timeOffset: 0
+		});
+		expect(result.snapshot.tt0133093).toEqual({ removed: false, watched: ['tt0133093'] });
+	});
 });
 
 describe('a title only Marquee has', () => {

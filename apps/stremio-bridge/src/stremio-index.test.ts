@@ -7,6 +7,7 @@ import {
 	type StremioIndexEntry,
 	changedIds,
 	readIndexRecord,
+	stremioMetaChanged,
 	stremioSide
 } from './stremio-index';
 import { type LibraryItem, libraryItem } from './testing/stremio';
@@ -22,6 +23,8 @@ const entry = (overrides: Partial<StremioIndexEntry> = {}): StremioIndexEntry =>
 	temp: false,
 	watched: '',
 	video_id: MOVIE,
+	timesWatched: 0,
+	flaggedWatched: 0,
 	...overrides
 });
 
@@ -34,6 +37,11 @@ const title = (overrides: Partial<MarqueeTitle> = {}): MarqueeTitle => ({
 });
 
 describe('the stored map', () => {
+	it('uses version 2 and rejects legacy version 1 records', () => {
+		expect(STREMIO_INDEX_VERSION).toBe(2);
+		expect(readIndexRecord({ version: 1, items: { [MOVIE]: entry() } })).toBeNull();
+	});
+
 	it('round-trips a record it wrote', () => {
 		const items: StremioIndex = { [MOVIE]: entry() };
 		const stored = { version: STREMIO_INDEX_VERSION, items };
@@ -120,6 +128,17 @@ describe('what a pass reads by id', () => {
 		).toEqual([]);
 	});
 
+	it('asks for a legacy movie write whose watched bitfield needs upgrading to timesWatched', () => {
+		const previous = {
+			[MOVIE]: entry({ watched: `${MOVIE}:1:eJxjAAABAAAB`, timesWatched: 0, flaggedWatched: 0 })
+		};
+		const watchedSnapshot = { [MOVIE]: { removed: false, watched: [MOVIE] } };
+
+		expect(
+			changedIds(previous, [[MOVIE, MTIME]], [title({ watched: [MOVIE] })], watchedSnapshot)
+		).toEqual([MOVIE]);
+	});
+
 	it('gives up on the id list past the cap, rather than reading part of the library', () => {
 		const meta = Array.from({ length: CHANGED_IDS_MAX + 1 }, (_, index): [string, number] => [
 			`tt${index}`,
@@ -128,6 +147,37 @@ describe('what a pass reads by id', () => {
 
 		expect(changedIds({}, meta, [], {})).toBeNull();
 		expect(changedIds({}, meta.slice(0, CHANGED_IDS_MAX), [], {})).toHaveLength(CHANGED_IDS_MAX);
+	});
+});
+
+describe('stremioMetaChanged', () => {
+	it('returns true when there is no stored index', () => {
+		expect(stremioMetaChanged(null, [])).toBe(true);
+	});
+
+	it('returns false when every id and mtime matches', () => {
+		expect(
+			stremioMetaChanged(
+				{ [MOVIE]: entry(), [OTHER]: entry({ mtime: MTIME + 5, type: 'series' }) },
+				[
+					[MOVIE, MTIME],
+					[OTHER, MTIME + 5]
+				]
+			)
+		).toBe(false);
+	});
+
+	it('returns true when an item is added, removed, or its mtime changes', () => {
+		const previous = { [MOVIE]: entry() };
+		expect(stremioMetaChanged(previous, [[MOVIE, MTIME + 1]])).toBe(true);
+		expect(
+			stremioMetaChanged(previous, [
+				[MOVIE, MTIME],
+				[OTHER, MTIME]
+			])
+		).toBe(true);
+		expect(stremioMetaChanged(previous, [])).toBe(true);
+		expect(stremioMetaChanged(previous, [[OTHER, MTIME]])).toBe(true);
 	});
 });
 
@@ -152,7 +202,12 @@ describe('the side a pass records', () => {
 			type: 'movie',
 			temp: false,
 			removed: false,
-			state: { watched: 'field' }
+			state: {
+				watched: 'field',
+				video_id: MOVIE,
+				timesWatched: 0,
+				flaggedWatched: 0
+			}
 		});
 	});
 

@@ -53,7 +53,14 @@ export interface StremioItem {
 	removed: boolean;
 	_mtime?: string;
 	/** Read, never rebuilt. Absent on a body that is not the shape this type hopes for. */
-	state?: { watched?: string; video_id?: string };
+	state?: {
+		watched?: string;
+		video_id?: string;
+		timesWatched?: number;
+		flaggedWatched?: number;
+		lastWatched?: string;
+		timeOffset?: number;
+	};
 }
 
 export interface ReconcileInput {
@@ -227,22 +234,32 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 			continue;
 		}
 
-		// A movie's bitfield is indexed by its own id — one bit, so no ordering to look up.
-		const keys = type === 'movie' ? [item._id] : input.videoKeys[item._id];
-		// Never a guess: without the ordering the bitfield was written against, a decode would answer
-		// with the wrong set, and writing that back would drop watched bits Stremio holds.
-		if (!keys || keys.length === 0) {
-			conflict('no-video-keys');
-			continue;
-		}
+		// A movie's watched state lives in `timesWatched`/`flaggedWatched`, not the episode bitfield.
+		let keys: string[];
+		let watched: string[];
+		let legacyMovieUpgrade = false;
+		if (type === 'movie') {
+			keys = [item._id];
+			watched = isMovieWatchedInStremio(item.state) ? [item._id] : [];
+			legacyMovieUpgrade = watched.length === 0 && hasLegacyMovieBit(item._id, item.state);
+		} else {
+			const videoKeys = input.videoKeys[item._id];
+			// Never a guess: without the ordering the bitfield was written against, a decode would answer
+			// with the wrong set, and writing that back would drop watched bits Stremio holds.
+			if (!videoKeys || videoKeys.length === 0) {
+				conflict('no-video-keys');
+				continue;
+			}
+			keys = videoKeys;
 
-		const read = readWatched(item.state?.watched, keys);
-		if (!('watched' in read)) {
-			conflict('unreadable-watched');
-			if (read.unreadable === 'stale-ordering') plan.staleOrderings.push(id);
-			continue;
+			const read = readWatched(item.state?.watched, keys);
+			if (!('watched' in read)) {
+				conflict('unreadable-watched');
+				if (read.unreadable === 'stale-ordering') plan.staleOrderings.push(id);
+				continue;
+			}
+			watched = read.watched;
 		}
-		const watched = read.watched;
 
 		// Stremio's four shapes in Marquee's two: `temp` is "played but never added", which Marquee
 		// can only hold as tracked — there is no watched-but-unlisted there.
@@ -260,25 +277,36 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 		}
 
 		if (agreed && !agrees(stremio, agreed)) {
-			// If only Stremio moved additively while Marquee still matches the last agreement (e.g. a
-			// missed addon webhook or a watch from another client), push the non-destructive Stremio
-			// addition to Marquee instead of deadlocking. Destructive moves (removals, unwatched bits)
-			// or concurrent edits on both sides still conflict for explicit resolution.
-			const watchedSet = new Set(watched);
-			if (
-				marquee &&
+			// A movie previously written with only the 1-bit `state.watched` field upgrades seamlessly to
+			// `timesWatched`/`flaggedWatched` instead of deadlocking on `stremio-changed`.
+			const canUpgradeLegacyMovie =
+				type === 'movie' &&
+				legacyMovieUpgrade &&
+				marquee !== null &&
 				agrees(marquee, agreed) &&
-				!stremio.removed &&
-				agreed.watched.every((key) => watchedSet.has(key))
-			) {
-				if (!budgeted()) continue;
-				plan.commands.push(listing(item, type, watched));
-				plan.snapshot[id] = stremio;
+				agreed.watched.includes(item._id) &&
+				!stremio.removed;
+			if (!canUpgradeLegacyMovie) {
+				// If only Stremio moved additively while Marquee still matches the last agreement (e.g. a
+				// missed addon webhook or a watch from another client), push the non-destructive Stremio
+				// addition to Marquee instead of deadlocking. Destructive moves (removals, unwatched bits)
+				// or concurrent edits on both sides still conflict for explicit resolution.
+				const watchedSet = new Set(watched);
+				if (
+					marquee &&
+					agrees(marquee, agreed) &&
+					!stremio.removed &&
+					agreed.watched.every((key) => watchedSet.has(key))
+				) {
+					if (!budgeted()) continue;
+					plan.commands.push(listing(item, type, watched));
+					plan.snapshot[id] = stremio;
+					continue;
+				}
+
+				conflict('stremio-changed');
 				continue;
 			}
-
-			conflict('stremio-changed');
-			continue;
 		}
 
 		if (agreed && marquee) {
@@ -301,13 +329,30 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 			// plans it again from the same agreement.
 			if (!budgeted()) continue;
 
+			const nextState =
+				type === 'movie'
+					? merged.length > 0
+						? {
+								...item.state,
+								watched: '',
+								timesWatched: Math.max(1, item.state?.timesWatched ?? 0),
+								flaggedWatched: Math.max(1, item.state?.flaggedWatched ?? 0),
+								lastWatched: item.state?.lastWatched ?? nowIso,
+								timeOffset: 0
+							}
+						: {
+								...item.state,
+								watched: ''
+							}
+					: { ...item.state, watched: encode(keys, merged) };
+
 			plan.snapshot[id] = target;
 			plan.puts.push({
 				...item,
 				_mtime: nowIso,
 				removed: target.removed,
 				temp: false,
-				state: { ...item.state, watched: encode(keys, merged) }
+				state: nextState
 			});
 			continue;
 		}
@@ -394,6 +439,20 @@ function readWatched(serialized: string | undefined, keys: string[]): WatchedRea
 
 	const watched = decode(serialized, keys);
 	return watched ? { watched } : unreadable;
+}
+
+/** Whether Stremio records a movie as watched (`timesWatched > 0` or `flaggedWatched > 0`). */
+function isMovieWatchedInStremio(state: StremioItem['state']): boolean {
+	return (state?.timesWatched ?? 0) > 0 || (state?.flaggedWatched ?? 0) > 0;
+}
+
+/** Whether a movie still carries a legacy 1-bit `state.watched` entry from before movie flags. */
+function hasLegacyMovieBit(id: string, state: StremioItem['state']): boolean {
+	return (
+		typeof state?.watched === 'string' &&
+		state.watched !== '' &&
+		decode(state.watched, [id])?.includes(id) === true
+	);
 }
 
 /** Same tombstone flag and same watched set. Order is the catalogue's, so compare as sets. */

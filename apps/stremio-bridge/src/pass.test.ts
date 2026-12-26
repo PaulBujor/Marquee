@@ -446,7 +446,12 @@ describe('adding a title only Marquee has', () => {
 		});
 		expect(item?.poster).toContain(MOVIE);
 		expect(item?.state.video_id).toBe(MOVIE);
-		expect(watchedBitfield([MOVIE]).decode(item?.state.watched ?? '')).toEqual([MOVIE]);
+		expect(item?.state).toMatchObject({
+			watched: '',
+			timesWatched: 1,
+			flaggedWatched: 1,
+			timeOffset: 0
+		});
 		expect(result.counts).toEqual({ applied: 1, created: 1, conflicted: 0, skipped: 0 });
 		// An agreement, because Stremio now holds the item: the next pass reads it and writes nothing.
 		expect(result.snapshot?.[MOVIE]).toEqual({ removed: false, watched: [MOVIE] });
@@ -460,6 +465,27 @@ describe('adding a title only Marquee has', () => {
 			skipped: 0
 		});
 		expect(written(again.account)).toEqual([]);
+	});
+
+	it('creates an unwatched movie with zero completion counters and empty watched field', async () => {
+		const { pass, account } = run({
+			entries: [
+				movieEntry({ tracking: { mediaId: 'media-2', status: 'want_to_watch', removed: false } })
+			],
+			movies: [MOVIE],
+			names: { [MOVIE]: 'The Matrix' }
+		});
+
+		const result = await pass;
+		const [item] = written(account);
+
+		expect(item?.state).toMatchObject({
+			watched: '',
+			video_id: MOVIE,
+			timesWatched: 0,
+			flaggedWatched: 0
+		});
+		expect(result.counts).toEqual({ applied: 1, created: 1, conflicted: 0, skipped: 0 });
 	});
 
 	it('creates a series against the ordering it looked up, and keeps that ordering', async () => {
@@ -652,6 +678,7 @@ describe('the catalogue ordering', () => {
 
 		expect(result.counts.conflicted).toBe(1);
 		expect(orderings.has(SERIES)).toBe(false);
+		expect(result.truncated).toBe(true);
 	});
 
 	// One fetched in the pass that is conflicting already is current: asking Cinemeta again answers
@@ -669,6 +696,31 @@ describe('the catalogue ordering', () => {
 
 		expect(result.counts.conflicted).toBe(1);
 		expect(orderings.get(SERIES)).toEqual(KEYS);
+		expect(result.truncated).toBe(false);
+	});
+
+	it('reuses prefetched datastoreMeta and index without calling datastoreMeta again', async () => {
+		const items = [seriesItem(SERIES, [KEYS[0]])];
+		const account = stremioAccountApi({ authKey: AUTH_KEY, items });
+		const catalogue = cinemetaApi({ series: { [SERIES]: KEYS } });
+		const marquee = marqueeApi({ entries: [entry()] });
+		const index = indexOf(items);
+		const meta: [string, number][] = [[SERIES, Date.parse(items[0]!._mtime ?? '') || 0]];
+
+		const result = await reconcilePass({
+			snapshot: { [SERIES]: { removed: false, watched: [KEYS[0]] } },
+			orderings: memoryOrderings({ [SERIES]: KEYS }).store,
+			misses: memoryMisses().store,
+			stremioIndex: memoryIndex(index).store,
+			stremio: { stremioApi: API, authKey: AUTH_KEY, fetchImpl: account.fetch },
+			cinemeta: { cinemetaApi: CATALOGUE, fetchImpl: catalogue.fetch },
+			marquee: { fetcher: marquee.fetcher, token: 'mqr_test' },
+			prefetched: { meta, index }
+		});
+
+		expect(result.counts.applied).toBe(0);
+		expect(account.requests.filter(({ url }) => url.endsWith('/datastoreMeta'))).toHaveLength(0);
+		expect(reads(account)).toEqual([]);
 	});
 });
 
