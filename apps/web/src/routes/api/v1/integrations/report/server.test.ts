@@ -146,6 +146,44 @@ describe('POST /api/v1/integrations/report', () => {
 		expect(row.createdAt?.getTime()).toBe(Date.parse(pairedAt));
 	});
 
+	it('preserves active conflicts when omitted and clears them when explicitly empty', async () => {
+		const res1 = await postReport({
+			provider: 'stremio',
+			instanceId: 'sbr_conflicts',
+			status: 'ok',
+			conflicts: [{ id: 'tt0098936', reason: 'unreadable-watched' }]
+		});
+		expect(res1.status).toBe(200);
+		const { id } = (await res1.json()) as { id: string };
+
+		// Idle probe heartbeat omits `conflicts`: existing list must remain intact.
+		const res2 = await postReport({
+			provider: 'stremio',
+			instanceId: 'sbr_conflicts',
+			status: 'ok'
+		});
+		expect(res2.status).toBe(200);
+		const [afterHeartbeat] = await api.db
+			.select({ conflicts: integrationInstances.conflicts })
+			.from(integrationInstances)
+			.where(eq(integrationInstances.id, id));
+		expect(afterHeartbeat.conflicts).toEqual([{ id: 'tt0098936', reason: 'unreadable-watched' }]);
+
+		// Completed run with `conflicts: []`: clears active conflicts.
+		const res3 = await postReport({
+			provider: 'stremio',
+			instanceId: 'sbr_conflicts',
+			status: 'ok',
+			conflicts: []
+		});
+		expect(res3.status).toBe(200);
+		const [afterClear] = await api.db
+			.select({ conflicts: integrationInstances.conflicts })
+			.from(integrationInstances)
+			.where(eq(integrationInstances.id, id));
+		expect(afterClear.conflicts).toEqual([]);
+	});
+
 	it('resolves IMDb externalId to mediaId and prunes activity to the newest 150 rows', async () => {
 		await api.db.insert(media).values({
 			id: MOVIE_ID,

@@ -188,7 +188,8 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 	const known = await input.orderings.read(seriesIds(side.items));
 	const missingOrderings = seriesIds(side.items).filter((id) => !known.has(id));
 	const toFetch = missingOrderings.slice(0, CATALOGUE_LOOKUPS_MAX);
-	const orderingsTruncated = missingOrderings.length > toFetch.length;
+	const deferredOrderingIds = new Set(missingOrderings.slice(CATALOGUE_LOOKUPS_MAX));
+	const orderingsTruncated = deferredOrderingIds.size > 0;
 	const fetched = await fetchOrderings(input.cinemeta, toFetch);
 
 	const nowMs = Date.now();
@@ -205,6 +206,7 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 		snapshot: input.snapshot,
 		videoKeys: Object.fromEntries([...known, ...fetched]),
 		freshMissIds,
+		deferredOrderingIds,
 		nowIso,
 		maxWrites: WRITES_MAX
 	});

@@ -82,6 +82,9 @@ const SEQUENCE_KEY = 'sequence';
 /** The last manual "Sync now" timestamp honored by a completed pass. */
 const LAST_SYNC_REQUEST_KEY = 'last-sync-request';
 
+/** Active conflict keys (`${id}:${reason}`) last reported to the integrations hub, for activity dedup. */
+const REPORTED_CONFLICTS_KEY = 'reported-conflicts';
+
 const PROVIDER_ID = 'stremio';
 
 const INSTANCE_ID_LENGTH = 12;
@@ -266,19 +269,48 @@ export class HandleRoom extends DurableObject<Env> {
 			(outcome.kind === 'ran' || error !== null || (outcome.kind === 'probe' && shouldWriteStatus));
 		if (shouldReport && runContext.marquee !== null && instanceId.length > 0) {
 			try {
-				await reportIntegration(runContext.marquee, {
-					provider: PROVIDER_ID,
-					instanceId,
-					status: error !== null ? 'error' : 'ok',
-					createdAt: runContext.createdAt,
-					lastProbeAt: status.lastProbeAt,
-					lastRunAt: status.lastRunAt,
-					lastAppliedAt: status.lastAppliedAt,
-					lastCounts: status.lastCounts,
-					lastError: status.lastError,
-					conflicts: outcome.result?.conflicts ?? [],
-					activity: outcome.result?.activity ?? []
-				});
+				if (outcome.kind === 'ran' && outcome.result) {
+					const previousConflictKeys = new Set(
+						(await this.ctx.storage.get<string[]>(REPORTED_CONFLICTS_KEY)) ?? []
+					);
+					const activity = outcome.result.activity.filter(
+						(item) =>
+							item.action !== 'conflict' ||
+							!previousConflictKeys.has(`${item.externalId ?? ''}:${item.detail ?? ''}`)
+					);
+					await reportIntegration(runContext.marquee, {
+						provider: PROVIDER_ID,
+						instanceId,
+						status: error !== null ? 'error' : 'ok',
+						createdAt: runContext.createdAt,
+						lastProbeAt: status.lastProbeAt,
+						lastRunAt: status.lastRunAt,
+						lastAppliedAt: status.lastAppliedAt,
+						lastCounts: status.lastCounts,
+						lastError: status.lastError,
+						conflicts: outcome.result.conflicts,
+						activity
+					});
+					const currentKeys = outcome.result.conflicts.map((c) => `${c.id}:${c.reason}`);
+					if (currentKeys.length > 0) {
+						await this.ctx.storage.put(REPORTED_CONFLICTS_KEY, currentKeys);
+					} else {
+						await this.ctx.storage.delete(REPORTED_CONFLICTS_KEY);
+					}
+				} else {
+					await reportIntegration(runContext.marquee, {
+						provider: PROVIDER_ID,
+						instanceId,
+						status: error !== null ? 'error' : 'ok',
+						createdAt: runContext.createdAt,
+						lastProbeAt: status.lastProbeAt,
+						lastRunAt: status.lastRunAt,
+						lastAppliedAt: status.lastAppliedAt,
+						lastCounts: status.lastCounts,
+						lastError: status.lastError,
+						activity: []
+					});
+				}
 			} catch (reportError) {
 				console.warn(
 					`[room] ${where} report failed: ${

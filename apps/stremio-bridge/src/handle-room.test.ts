@@ -1092,13 +1092,14 @@ describe('integration reporting and sync-now', () => {
 			await handle.alarm();
 			expect(upstream.reports).toHaveLength(0);
 
-			// Past 10-minute throttle window: status refreshed and reported.
+			// Past 10-minute throttle window: status refreshed and reported, omitting `conflicts`.
 			vi.setSystemTime(start + 11 * 60 * 1000);
 			await handle.alarm();
 			expect(upstream.reports).toHaveLength(1);
 			expect(upstream.reports[0]).toMatchObject({ status: 'ok' });
+			expect(upstream.reports[0]).not.toHaveProperty('conflicts');
 
-			// Error path reports status: 'error'.
+			// Error path reports status: 'error' and omits `conflicts`.
 			upstream.reports.length = 0;
 			vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
 				const url = new URL(input instanceof Request ? input.url : String(input));
@@ -1108,8 +1109,75 @@ describe('integration reporting and sync-now', () => {
 			await handle.alarm();
 			expect(upstream.reports).toHaveLength(1);
 			expect(upstream.reports[0]).toMatchObject({ status: 'error' });
+			expect(upstream.reports[0]).not.toHaveProperty('conflicts');
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it('deduplicates repeated conflict activity while keeping active conflicts current', async () => {
+		const corruptItem: LibraryItem = {
+			...libraryItem({ _id: SERIES, name: 'Breaking Bad', type: 'series' }),
+			state: { video_id: KEYS[0], watched: `${KEYS[0]}:2:not-valid-base64!` }
+		};
+		const upstream = upstreams({ items: [corruptItem] });
+		const { room: handle, values } = room({ marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		// First run: reports conflict in both `conflicts` and `activity`.
+		await handle.alarm();
+		expect(upstream.reports).toHaveLength(1);
+		expect(upstream.reports[0]).toMatchObject({
+			conflicts: [{ id: SERIES, reason: 'unreadable-watched' }],
+			activity: [
+				{ direction: 'out', action: 'conflict', externalId: SERIES, detail: 'unreadable-watched' }
+			]
+		});
+		expect(values.get('reported-conflicts')).toEqual([`${SERIES}:unreadable-watched`]);
+
+		// Second run with the same ongoing conflict: still reports `conflicts`, omits duplicate activity.
+		await handle.nudge();
+		await handle.alarm();
+		expect(upstream.reports).toHaveLength(2);
+		expect(upstream.reports[1]).toMatchObject({
+			conflicts: [{ id: SERIES, reason: 'unreadable-watched' }],
+			activity: []
+		});
+
+		// Once resolved, `reported-conflicts` clears so a future recurrence is logged again.
+		await upstream.account.fetch(`${API}/datastorePut`, {
+			method: 'POST',
+			body: JSON.stringify({
+				authKey: record.stremioAuthKey,
+				collection: 'libraryItem',
+				changes: [
+					{
+						...corruptItem,
+						_mtime: '2026-01-02T00:00:00.000Z',
+						state: { video_id: KEYS[0], watched: '' }
+					}
+				]
+			})
+		});
+		await handle.nudge();
+		await handle.alarm();
+		expect(values.has('reported-conflicts')).toBe(false);
+
+		await upstream.account.fetch(`${API}/datastorePut`, {
+			method: 'POST',
+			body: JSON.stringify({
+				authKey: record.stremioAuthKey,
+				collection: 'libraryItem',
+				changes: [{ ...corruptItem, _mtime: '2026-01-03T00:00:00.000Z' }]
+			})
+		});
+		await handle.nudge();
+		await handle.alarm();
+		expect(upstream.reports[3]).toMatchObject({
+			conflicts: [{ id: SERIES, reason: 'unreadable-watched' }],
+			activity: [
+				{ direction: 'out', action: 'conflict', externalId: SERIES, detail: 'unreadable-watched' }
+			]
+		});
 	});
 });
