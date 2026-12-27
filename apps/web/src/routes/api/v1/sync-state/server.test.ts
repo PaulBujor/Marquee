@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createTestApi, type TestApi } from '#lib/testing/http.js';
+import { integrationInstances } from '#lib/server/db/schema.js';
+import { requestIntegrationSync } from '#lib/server/integrations/index.js';
 import { applyEvents } from '#lib/server/sync/projection.js';
 import { tmdbMediaId, type EventEnvelope } from '#lib/sync/events.js';
 import { setTestBindings } from '#lib/server/test/cloudflare-workers.js';
@@ -96,5 +98,36 @@ describe('GET /api/v1/sync-state', () => {
 
 		expect(response.status).toBe(429);
 		expect(response.headers.get('retry-after')).toBe('60');
+	});
+
+	it('includes syncRequestedAt only when both provider and instanceId are provided', async () => {
+		await api.db.insert(integrationInstances).values({
+			id: 'inst-1',
+			userId: api.alice.id,
+			provider: 'stremio',
+			instanceId: 'sbr_12345678',
+			status: 'ok'
+		});
+
+		const plain = await api.call(GET, {
+			path: '/api/v1/sync-state?provider=stremio',
+			token: api.alice.token
+		});
+		expect(await plain.json()).toEqual({ sequence: 0 });
+
+		const initial = await api.call(GET, {
+			path: '/api/v1/sync-state?provider=stremio&instanceId=sbr_12345678',
+			token: api.alice.token
+		});
+		expect(await initial.json()).toEqual({ sequence: 0, syncRequestedAt: null });
+
+		const requestedAt = await requestIntegrationSync(api.db, api.alice.id, 'inst-1');
+		expect(requestedAt).toEqual(expect.any(Number));
+
+		const after = await api.call(GET, {
+			path: '/api/v1/sync-state?provider=stremio&instanceId=sbr_12345678',
+			token: api.alice.token
+		});
+		expect(await after.json()).toEqual({ sequence: 0, syncRequestedAt: requestedAt });
 	});
 });

@@ -5,7 +5,9 @@ import {
 	listLibrary,
 	MarqueeError,
 	PAGES_MAX,
+	readSyncProbe,
 	readSyncState,
+	reportIntegration,
 	type LibraryEntry,
 	type MarqueeClient
 } from './marquee';
@@ -74,6 +76,51 @@ describe('readSyncState', () => {
 		const { fetcher } = stubBinding({ [SYNC_STATE]: () => new Response('nope', { status: 401 }) });
 
 		await expect(readSyncState(client(fetcher))).rejects.toMatchObject({ status: 401 });
+	});
+});
+
+describe('readSyncProbe', () => {
+	it('passes provider and instanceId query params and parses syncRequestedAt', async () => {
+		const url = `${SYNC_STATE}?provider=stremio&instanceId=sbr_01234567`;
+		const { fetcher, calls } = stubBinding({
+			[url]: () => Response.json({ sequence: 5, syncRequestedAt: 1700000000000 })
+		});
+
+		await expect(
+			readSyncProbe(client(fetcher), { provider: 'stremio', instanceId: 'sbr_01234567' })
+		).resolves.toEqual({ sequence: 5, syncRequestedAt: 1700000000000 });
+		expect(calls).toHaveLength(1);
+	});
+
+	it('normalizes missing syncRequestedAt to null', async () => {
+		const { fetcher } = stubBinding({ [SYNC_STATE]: () => Response.json({ sequence: 3 }) });
+
+		await expect(readSyncProbe(client(fetcher))).resolves.toEqual({
+			sequence: 3,
+			syncRequestedAt: null
+		});
+	});
+});
+
+describe('reportIntegration', () => {
+	it('posts the report payload with bearer auth', async () => {
+		const reportUrl = 'https://marquee.internal/api/v1/integrations/report';
+		const { fetcher, calls } = stubBinding({
+			[reportUrl]: () => Response.json({ ok: true, id: 'inst-1' })
+		});
+		const payload = {
+			provider: 'stremio',
+			instanceId: 'sbr_01234567',
+			status: 'ok' as const,
+			lastCounts: { applied: 1, created: 0, conflicted: 0, skipped: 0 }
+		};
+
+		await reportIntegration(client(fetcher), payload);
+
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.init?.method).toBe('POST');
+		expect(new Headers(calls[0]?.init?.headers).get('authorization')).toBe(`Bearer ${TOKEN}`);
+		expect(JSON.parse(String(calls[0]?.init?.body))).toEqual(payload);
 	});
 });
 

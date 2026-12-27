@@ -6,6 +6,8 @@ import {
 	adminAudit,
 	credits,
 	episodes,
+	integrationActivity,
+	integrationInstances,
 	media,
 	people,
 	seasons,
@@ -37,6 +39,21 @@ async function seed(db: Db) {
 	await db.insert(people).values({ id: 'p-1', name: 'Keanu Reeves', ownerUserId: 'user-1' });
 	await db.insert(credits).values({ mediaId: 'm-1', personId: 'p-1', role: 'cast' });
 	await db.insert(tracking).values({ id: 't-1', userId: 'user-1', mediaId: 'm-1' });
+	await db.insert(integrationInstances).values({
+		id: 'ii-1',
+		userId: 'user-1',
+		provider: 'stremio',
+		instanceId: 'sbr_test1234',
+		status: 'ok'
+	});
+	await db.insert(integrationActivity).values({
+		id: 'ia-1',
+		userId: 'user-1',
+		provider: 'stremio',
+		instanceId: 'sbr_test1234',
+		direction: 'out',
+		action: 'updated'
+	});
 }
 
 describe('deleteUser', () => {
@@ -125,7 +142,17 @@ describe('deleteUserCascade', () => {
 
 		await deleteUserCascade(db, { id: 'user-1', email: 'target@example.com' });
 
-		for (const table of [sessions, tracking, credits, episodes, seasons, media, people]) {
+		for (const table of [
+			sessions,
+			tracking,
+			integrationActivity,
+			integrationInstances,
+			credits,
+			episodes,
+			seasons,
+			media,
+			people
+		]) {
 			expect(await db.select().from(table)).toHaveLength(0);
 		}
 		expect((await db.select().from(users)).map((row) => row.id)).toEqual(['admin-1']);
@@ -152,6 +179,8 @@ describe('deleteUserCascade', () => {
 				'email_change_tokens',
 				'episode_watches',
 				'events',
+				'integration_activity',
+				'integration_instances',
 				'media',
 				'notification_log',
 				'passkey_challenges',

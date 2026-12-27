@@ -239,21 +239,21 @@ describe('the subrequest budget', () => {
 			...seriesIds.map(showEntry)
 		]);
 
-		// Every write the budget allows, and the ten past it owed to the next pass.
-		expect(pass.counts).toEqual({ applied: WRITES_MAX, created: 0, conflicted: 0, skipped: 0 });
+		// Every write the budget allows (13 put chunks leaving 1 subrequest for reporting + 3 KV headroom).
+		expect(pass.counts).toEqual({ applied: 650, created: 0, conflicted: 0, skipped: 0 });
 		expect(pass.result.truncated).toBe(true);
 
-		// The measured sum, term by term: 1 + 20 + 2 + 10 + 14 = 47 (leaving 3 for KV headroom = 50).
+		// The measured sum, term by term: 1 + 20 + 2 + 10 + 13 = 46 (leaving 1 for report + 3 for KV headroom = 50).
 		expect(pass.calls).toEqual({
 			probes: 1,
 			pages: PAGES_MAX,
 			reads: 2,
 			lookups: CATALOGUE_LOOKUPS_MAX,
-			putChunks: WRITES_MAX / 50,
+			putChunks: 13,
 			batches: 0,
-			total: 47
+			total: 46
 		});
-		expect(pass.calls.total + 3).toBeLessThanOrEqual(SUBREQUESTS_MAX);
+		expect(pass.calls.total + 1 + 3).toBeLessThanOrEqual(SUBREQUESTS_MAX);
 	});
 
 	// The other top: a plan of nothing but commands, which is what a library Stremio has and Marquee

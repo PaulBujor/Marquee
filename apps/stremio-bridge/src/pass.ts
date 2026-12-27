@@ -15,6 +15,7 @@ import {
 } from './cinemeta';
 import {
 	COMMAND_BATCH_MAX,
+	type IntegrationActivityItem,
 	type MarqueeClient,
 	applyCommands,
 	listLibraryWithPages,
@@ -49,6 +50,7 @@ import { encode } from './watched-field';
 const SUBREQUESTS_MAX = 50;
 const KV_HEADROOM = 3;
 const PROBE_SUBREQUESTS = 1;
+const REPORT_SUBREQUESTS = 1;
 const PUT_ITEMS_MAX = 50;
 const META_CONCURRENCY = 4;
 
@@ -72,6 +74,9 @@ const PLAN_SAMPLE_MAX = 5;
  * recognise — but a pattern repeated across a whole library is one bug, so a handful names it.
  */
 export const CONFLICT_SAMPLE_MAX = 10;
+
+export const REPORT_CONFLICTS_MAX = 20;
+export const REPORT_ACTIVITY_MAX = 30;
 
 /**
  * Stremio's side as the last pass read it: what a delta is computed against, and what the merge is
@@ -128,6 +133,11 @@ export interface PassInput {
 	};
 }
 
+export interface ReportedConflict {
+	id: string;
+	reason: string;
+}
+
 export interface PassResult {
 	/**
 	 * The agreement to record. Persist it only once this pass has returned. **Null on a dry run,** which
@@ -146,6 +156,10 @@ export interface PassResult {
 	 * owed, so the next pass should follow on soon.
 	 */
 	truncated: boolean;
+	/** Capped conflicts reported to Marquee's integrations hub. */
+	conflicts: ReportedConflict[];
+	/** Capped outbound writes and conflicts reported to Marquee's integrations hub. */
+	activity: IntegrationActivityItem[];
 }
 
 export async function reconcilePass(input: PassInput): Promise<PassResult> {
@@ -195,7 +209,8 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 		maxWrites: WRITES_MAX
 	});
 
-	const spentOnReads = KV_HEADROOM + PROBE_SUBREQUESTS + pages + readsCount + fetched.size;
+	const spentOnReads =
+		KV_HEADROOM + PROBE_SUBREQUESTS + REPORT_SUBREQUESTS + pages + readsCount + fetched.size;
 	const remainingSubrequests = Math.max(0, SUBREQUESTS_MAX - spentOnReads);
 	const reservedPutChunks =
 		plan.creates.length === 0
@@ -302,6 +317,12 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 		);
 
 	const retryableFailure = commands.failed.some(({ code }) => code === 'upstream_unavailable');
+	const allConflicts: ReportedConflict[] = [
+		...plan.conflicts,
+		...commands.failed.map(({ id, code }) => ({ id, reason: code }))
+	];
+	const reportedConflicts = allConflicts.slice(0, REPORT_CONFLICTS_MAX);
+	const activity = buildActivity(keptCreates, keptPuts, allConflicts, nowIso);
 
 	return {
 		snapshot: plan.snapshot,
@@ -324,8 +345,64 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 				adapted.skipped.noEpisodeState +
 				plan.skippedMisses +
 				creates.notOnPlatform
-		}
+		},
+		conflicts: reportedConflicts,
+		activity
 	};
+}
+
+function buildActivity(
+	created: CreatedItem[],
+	puts: StremioItem[],
+	conflicts: ReportedConflict[],
+	occurredAt: string
+): IntegrationActivityItem[] {
+	const items: IntegrationActivityItem[] = [];
+
+	for (const { item, watched } of created) {
+		if (items.length >= REPORT_ACTIVITY_MAX) break;
+		items.push({
+			direction: 'out',
+			action: 'created',
+			externalId: item._id,
+			title: item.name || null,
+			detail: watched.length > 0 ? 'Added as watched' : 'Added to Stremio',
+			occurredAt
+		});
+	}
+
+	for (const item of puts) {
+		if (items.length >= REPORT_ACTIVITY_MAX) break;
+		const isMovieWatched =
+			item.type === 'movie' &&
+			((item.state?.timesWatched ?? 0) > 0 || (item.state?.flaggedWatched ?? 0) > 0);
+		const title = 'name' in item && typeof item.name === 'string' && item.name ? item.name : null;
+		items.push({
+			direction: 'out',
+			action: item.removed ? 'removed' : 'updated',
+			externalId: item._id,
+			title,
+			detail: item.removed
+				? 'Removed from Stremio'
+				: isMovieWatched
+					? 'Marked watched'
+					: 'Synced watched state',
+			occurredAt
+		});
+	}
+
+	for (const conflict of conflicts) {
+		if (items.length >= REPORT_ACTIVITY_MAX) break;
+		items.push({
+			direction: 'out',
+			action: 'conflict',
+			externalId: conflict.id,
+			detail: conflict.reason,
+			occurredAt
+		});
+	}
+
+	return items;
 }
 
 /** One create, built: the title it came from, the item Stremio will hold, and the field's watched set. */
@@ -512,7 +589,9 @@ function dryRun(
 			skipped:
 				skipped.noImdbId + skipped.noEpisodeState + plan.skippedMisses + creates.notOnPlatform
 		},
-		truncated: plan.truncated || creates.deferred > 0 || orderingsTruncated
+		truncated: plan.truncated || creates.deferred > 0 || orderingsTruncated,
+		conflicts: plan.conflicts.slice(0, REPORT_CONFLICTS_MAX),
+		activity: []
 	};
 }
 

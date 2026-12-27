@@ -21,7 +21,13 @@
 import { DurableObject } from 'cloudflare:workers';
 import { markAuthFailed, readBridge, shortHandle, type BridgeRecord } from './bridges';
 import { CINEMETA_API_URL, MISSES_VERSION, type MissesRecord, readMissesRecord } from './cinemeta';
-import { type MarqueeClient, MarqueeError, isDeadToken, readSyncState } from './marquee';
+import {
+	type MarqueeClient,
+	MarqueeError,
+	isDeadToken,
+	readSyncProbe,
+	reportIntegration
+} from './marquee';
 import {
 	type MissStore,
 	type OrderingStore,
@@ -72,6 +78,13 @@ const MISSES_KEY = 'catalogue-misses';
 
 /** The watermark the last pass planned against, which is what makes a probe able to answer at all. */
 const SEQUENCE_KEY = 'sequence';
+
+/** The last manual "Sync now" timestamp honored by a completed pass. */
+const LAST_SYNC_REQUEST_KEY = 'last-sync-request';
+
+const PROVIDER_ID = 'stremio';
+
+const INSTANCE_ID_LENGTH = 12;
 
 /**
  * Set by anything that must make the next alarm run a pass whatever the watermark says: an inbound
@@ -181,16 +194,28 @@ export class HandleRoom extends DurableObject<Env> {
 		const forced = (await this.ctx.storage.get<boolean>(FORCE_KEY)) === true;
 		if (forced) await this.ctx.storage.delete(FORCE_KEY);
 
+		const handle = this.ctx.id.name ?? '';
+		const instanceId = handle.slice(0, INSTANCE_ID_LENGTH);
+		const runContext: {
+			marquee: MarqueeClient | null;
+			authFailed: boolean;
+			marqueeFailed: boolean;
+		} = {
+			marquee: null,
+			authFailed: false,
+			marqueeFailed: false
+		};
+
 		let outcome: AlarmOutcome = { kind: 'skipped', result: null, blocked: null, probed: false };
 		let error: string | null = null;
 
 		try {
-			outcome = await this.run(forced);
+			outcome = await this.run(forced, handle, instanceId, runContext);
 		} catch (thrown) {
 			error = thrown instanceof Error ? thrown.message : String(thrown);
 		}
 
-		const where = shortHandle(this.ctx.id.name ?? '');
+		const where = shortHandle(handle);
 
 		// Unpaired handles purge all DO state (protecting against cross-account leakage on re-pair)
 		// and clear the alarm so neither unpaired nor auth-failed handles spin every 2 minutes forever.
@@ -230,6 +255,35 @@ export class HandleRoom extends DurableObject<Env> {
 			previous.blocked !== null ||
 			Date.now() - Date.parse(previous.lastProbeAt) >= PROBE_STATUS_WRITE_INTERVAL_MS;
 		if (shouldWriteStatus) await this.ctx.storage.put(STATUS_KEY, status);
+
+		const shouldReport =
+			this.env.DRY_RUN !== '1' &&
+			runContext.marquee !== null &&
+			!runContext.authFailed &&
+			!runContext.marqueeFailed &&
+			(outcome.kind === 'ran' || error !== null || (outcome.kind === 'probe' && shouldWriteStatus));
+		if (shouldReport && runContext.marquee !== null && instanceId.length > 0) {
+			try {
+				await reportIntegration(runContext.marquee, {
+					provider: PROVIDER_ID,
+					instanceId,
+					status: error !== null ? 'error' : 'ok',
+					lastProbeAt: status.lastProbeAt,
+					lastRunAt: status.lastRunAt,
+					lastAppliedAt: status.lastAppliedAt,
+					lastCounts: status.lastCounts,
+					lastError: status.lastError,
+					conflicts: outcome.result?.conflicts ?? [],
+					activity: outcome.result?.activity ?? []
+				});
+			} catch (reportError) {
+				console.warn(
+					`[room] ${where} report failed: ${
+						reportError instanceof Error ? reportError.message : String(reportError)
+					}`
+				);
+			}
+		}
 
 		// A truncated plan is work still owed, so it is followed on inside the nudge window — and forced,
 		// because the next alarm would otherwise probe an unchanged Marquee and never drain it. Not for a
@@ -274,8 +328,12 @@ export class HandleRoom extends DurableObject<Env> {
 	 * A handle there is nothing to reconcile with is a skip — never a pass that found nothing to do —
 	 * and a `blocked` reason when the skip is a refusal rather than an idle handle.
 	 */
-	private async run(forced: boolean): Promise<AlarmOutcome> {
-		const handle = this.ctx.id.name;
+	private async run(
+		forced: boolean,
+		handle: string,
+		instanceId: string,
+		runContext: { marquee: MarqueeClient | null; authFailed: boolean; marqueeFailed: boolean }
+	): Promise<AlarmOutcome> {
 		const bridge = handle
 			? await readBridge(this.env.BRIDGES, handle, this.env.BRIDGE_KV_KEY)
 			: null;
@@ -284,29 +342,38 @@ export class HandleRoom extends DurableObject<Env> {
 		// refusal is one step from recovery — but the skip has to say which case it was, because a
 		// zero-count status on its own reads as a healthy handle with nothing to do.
 		if (!handle || !bridge) return { kind: 'skipped', result: null, blocked: null, probed: false };
-		if (bridge.authFailedAt)
+		if (bridge.authFailedAt) {
+			runContext.authFailed = true;
 			return { kind: 'skipped', result: null, blocked: 'auth-failed', probed: false };
+		}
 
 		const marquee: MarqueeClient = { fetcher: this.env.MARQUEE, token: bridge.marqueeToken };
+		runContext.marquee = marquee;
 
 		try {
-			const sequence = await readSyncState(marquee);
+			const probe = await readSyncProbe(marquee, { provider: PROVIDER_ID, instanceId });
 
-			// The cheap path: check both Marquee's event watermark and Stremio's change index before
-			// running a full pass, so Stremio-side playback updates are picked up without waiting for an
-			// unrelated Marquee edit. A nudge skips this check and forces a pass regardless.
+			// The cheap path: check Marquee's event watermark, any manual sync request, and Stremio's
+			// change index before running a full pass, so Stremio-side playback updates are picked up
+			// without waiting for an unrelated Marquee edit. A nudge skips this check and forces a pass.
 			const planned = await this.ctx.storage.get<number>(SEQUENCE_KEY);
-			const marqueeChanged = passOwed(forced, planned, sequence);
+			const lastSyncRequest = (await this.ctx.storage.get<number>(LAST_SYNC_REQUEST_KEY)) ?? 0;
+			const marqueeChanged = passOwed(forced, planned, probe.sequence);
+			const syncRequested =
+				probe.syncRequestedAt !== null && probe.syncRequestedAt > lastSyncRequest;
 			const stremio = { stremioApi: this.env.STREMIO_API_URL, authKey: bridge.stremioAuthKey };
 			const indexStore = stremioIndexStore(this.ctx.storage);
 			const [previousIndex, meta] = await Promise.all([indexStore.read(), datastoreMeta(stremio)]);
-			if (!marqueeChanged && !stremioMetaChanged(previousIndex, meta))
+			if (!marqueeChanged && !syncRequested && !stremioMetaChanged(previousIndex, meta))
 				return { kind: 'probe', result: null, blocked: null, probed: true };
 
 			const result = await this.reconcile(bridge, { meta, index: previousIndex });
 			// Recorded only for a pass that returned: one that threw must leave the watermark where it was,
 			// or the change it failed to apply would read as settled until Marquee's next write.
-			await this.ctx.storage.put(SEQUENCE_KEY, sequence);
+			await this.ctx.storage.put(SEQUENCE_KEY, probe.sequence);
+			if (syncRequested && probe.syncRequestedAt !== null) {
+				await this.ctx.storage.put(LAST_SYNC_REQUEST_KEY, probe.syncRequestedAt);
+			}
 
 			return { kind: 'ran', result, blocked: null, probed: true };
 		} catch (thrown) {
@@ -315,8 +382,13 @@ export class HandleRoom extends DurableObject<Env> {
 			// — is that; a 403 comes from in front of the Worker, so it is a transient outage and rides
 			// the alarm's backoff like any other failure. The probe answers 401 the same way, so it is
 			// classified here rather than around the pass alone.
-			if (thrown instanceof MarqueeError && isDeadToken(thrown.status))
-				await markAuthFailed(this.env.BRIDGES, handle, bridge, this.env.BRIDGE_KV_KEY);
+			if (thrown instanceof MarqueeError) {
+				runContext.marqueeFailed = true;
+				if (isDeadToken(thrown.status)) {
+					runContext.authFailed = true;
+					await markAuthFailed(this.env.BRIDGES, handle, bridge, this.env.BRIDGE_KV_KEY);
+				}
+			}
 			throw thrown;
 		}
 	}
