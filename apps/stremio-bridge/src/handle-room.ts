@@ -200,10 +200,12 @@ export class HandleRoom extends DurableObject<Env> {
 			marquee: MarqueeClient | null;
 			authFailed: boolean;
 			marqueeFailed: boolean;
+			createdAt: string | null;
 		} = {
 			marquee: null,
 			authFailed: false,
-			marqueeFailed: false
+			marqueeFailed: false,
+			createdAt: null
 		};
 
 		let outcome: AlarmOutcome = { kind: 'skipped', result: null, blocked: null, probed: false };
@@ -268,6 +270,7 @@ export class HandleRoom extends DurableObject<Env> {
 					provider: PROVIDER_ID,
 					instanceId,
 					status: error !== null ? 'error' : 'ok',
+					createdAt: runContext.createdAt,
 					lastProbeAt: status.lastProbeAt,
 					lastRunAt: status.lastRunAt,
 					lastAppliedAt: status.lastAppliedAt,
@@ -332,7 +335,12 @@ export class HandleRoom extends DurableObject<Env> {
 		forced: boolean,
 		handle: string,
 		instanceId: string,
-		runContext: { marquee: MarqueeClient | null; authFailed: boolean; marqueeFailed: boolean }
+		runContext: {
+			marquee: MarqueeClient | null;
+			authFailed: boolean;
+			marqueeFailed: boolean;
+			createdAt: string | null;
+		}
 	): Promise<AlarmOutcome> {
 		const bridge = handle
 			? await readBridge(this.env.BRIDGES, handle, this.env.BRIDGE_KV_KEY)
@@ -349,6 +357,7 @@ export class HandleRoom extends DurableObject<Env> {
 
 		const marquee: MarqueeClient = { fetcher: this.env.MARQUEE, token: bridge.marqueeToken };
 		runContext.marquee = marquee;
+		runContext.createdAt = bridge.createdAt;
 
 		try {
 			const probe = await readSyncProbe(marquee, { provider: PROVIDER_ID, instanceId });

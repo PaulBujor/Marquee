@@ -7,32 +7,44 @@
 	import AlertTriangleIcon from '@lucide/svelte/icons/alert-triangle';
 	import ArrowLeftIcon from '@lucide/svelte/icons/arrow-left';
 	import ArrowRightIcon from '@lucide/svelte/icons/arrow-right';
+	import ChevronLeftIcon from '@lucide/svelte/icons/chevron-left';
+	import ChevronRightIcon from '@lucide/svelte/icons/chevron-right';
 	import RefreshCwIcon from '@lucide/svelte/icons/refresh-cw';
 	import {
 		formatActionLabel,
 		formatProviderName,
 		formatRelativeTime,
 		type ActivityFilter,
-		type IntegrationActivityDTO
+		type IntegrationActivityDTO,
+		type IntegrationActivityPagination
 	} from './types';
 
 	let {
 		activity,
+		pagination,
 		filter,
 		loading,
 		refreshing,
 		online,
 		onFilterChange,
+		onPageChange,
 		onRefresh
 	}: {
 		activity: IntegrationActivityDTO[];
+		pagination: IntegrationActivityPagination;
 		filter: ActivityFilter;
 		loading: boolean;
 		refreshing: boolean;
 		online: boolean;
 		onFilterChange: (next: ActivityFilter) => void;
+		onPageChange: (nextPage: number) => void;
 		onRefresh: () => void;
 	} = $props();
+
+	const rangeStart = $derived(
+		pagination.total === 0 ? 0 : (pagination.page - 1) * pagination.pageSize + 1
+	);
+	const rangeEnd = $derived(Math.min(pagination.page * pagination.pageSize, pagination.total));
 
 	const FILTERS: { value: ActivityFilter; label: string }[] = [
 		{ value: 'all', label: 'All' },
@@ -158,6 +170,40 @@
 					</li>
 				{/each}
 			</ul>
+
+			{#if pagination.total > 0 && pagination.totalPages > 1}
+				<div
+					class="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3 text-xs text-muted-foreground"
+				>
+					<span>Showing {rangeStart}–{rangeEnd} of {pagination.total}</span>
+					<div class="flex items-center gap-2">
+						<Button
+							variant="outline"
+							size="sm"
+							disabled={!online || loading || refreshing || pagination.page <= 1}
+							onclick={() => onPageChange(pagination.page - 1)}
+						>
+							<ChevronLeftIcon class="size-3.5" />
+							Previous
+						</Button>
+						<span class="px-1 text-foreground tabular-nums">
+							Page {pagination.page} of {pagination.totalPages}
+						</span>
+						<Button
+							variant="outline"
+							size="sm"
+							disabled={!online ||
+								loading ||
+								refreshing ||
+								pagination.page >= pagination.totalPages}
+							onclick={() => onPageChange(pagination.page + 1)}
+						>
+							Next
+							<ChevronRightIcon class="size-3.5" />
+						</Button>
+					</div>
+				</div>
+			{/if}
 		{/if}
 	</Card.Content>
 </Card.Root>

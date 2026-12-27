@@ -143,8 +143,9 @@ describe('integrations management API', () => {
 		});
 		expect(allRes.status).toBe(200);
 		const all = (await allRes.json()) as {
-			instances: { id: string }[];
+			instances: { id: string; createdAt: number | null }[];
 			duplicateProviders: string[];
+			pagination: { page: number; pageSize: number; total: number; totalPages: number };
 			activity: {
 				direction: string;
 				action: string;
@@ -155,7 +156,9 @@ describe('integrations management API', () => {
 			}[];
 		};
 		expect(all.instances.map((i) => i.id)).toEqual(['inst-a', 'inst-b']);
+		expect(all.instances[0]?.createdAt).toBeNull();
 		expect(all.duplicateProviders).toEqual(['stremio']);
+		expect(all.pagination).toEqual({ page: 1, pageSize: 50, total: 3, totalPages: 1 });
 		expect(all.activity).toHaveLength(3);
 		expect(all.activity.find((a) => a.action === 'created')).toMatchObject({
 			direction: 'out',
@@ -186,6 +189,88 @@ describe('integrations management API', () => {
 		const conflictBody = (await conflictRes.json()) as { activity: { action: string }[] };
 		expect(conflictBody.activity).toHaveLength(1);
 		expect(conflictBody.activity[0]?.action).toBe('conflict');
+	});
+
+	it('paginates activity 10 per page, clamps out-of-range pages, and respects filters', async () => {
+		const createdAt = new Date('2026-01-02T03:04:05.000Z');
+		await api.db.insert(integrationInstances).values({
+			id: 'inst-page',
+			userId: api.alice.id,
+			apiTokenId: api.alice.row.id,
+			provider: 'stremio',
+			instanceId: 'sbr_page1234',
+			status: 'ok',
+			createdAt
+		});
+
+		const baseMs = Date.UTC(2026, 0, 1);
+		const rows = Array.from({ length: 14 }, (_, idx) => ({
+			id: `act-${String(idx).padStart(2, '0')}`,
+			userId: api.alice.id,
+			apiTokenId: api.alice.row.id,
+			provider: 'stremio',
+			instanceId: 'sbr_page1234',
+			direction: 'out' as const,
+			action: idx < 3 ? ('conflict' as const) : ('updated' as const),
+			externalId: `tt${1000000 + idx}`,
+			detail: `item-${idx}`,
+			occurredAt: new Date(baseMs + idx * 1000)
+		}));
+		for (let i = 0; i < rows.length; i += 8) {
+			await api.db.insert(integrationActivity).values(rows.slice(i, i + 8));
+		}
+
+		const page1Res = await api.call(GET, {
+			path: '/api/integrations?page=1&limit=10',
+			user: { id: api.alice.id }
+		});
+		expect(page1Res.status).toBe(200);
+		const page1 = (await page1Res.json()) as {
+			instances: { createdAt: number | null }[];
+			activity: { id: string }[];
+			pagination: { page: number; pageSize: number; total: number; totalPages: number };
+		};
+		expect(page1.instances[0]?.createdAt).toBe(createdAt.getTime());
+		expect(page1.pagination).toEqual({ page: 1, pageSize: 10, total: 14, totalPages: 2 });
+		expect(page1.activity).toHaveLength(10);
+		expect(page1.activity[0]?.id).toBe('act:act-13');
+		expect(page1.activity[9]?.id).toBe('act:act-04');
+
+		const page2Res = await api.call(GET, {
+			path: '/api/integrations?page=2&limit=10',
+			user: { id: api.alice.id }
+		});
+		const page2 = (await page2Res.json()) as {
+			activity: { id: string }[];
+			pagination: { page: number; pageSize: number; total: number; totalPages: number };
+		};
+		expect(page2.pagination).toEqual({ page: 2, pageSize: 10, total: 14, totalPages: 2 });
+		expect(page2.activity.map((item) => item.id)).toEqual([
+			'act:act-03',
+			'act:act-02',
+			'act:act-01',
+			'act:act-00'
+		]);
+
+		const clampedRes = await api.call(GET, {
+			path: '/api/integrations?page=99&limit=10',
+			user: { id: api.alice.id }
+		});
+		const clamped = (await clampedRes.json()) as {
+			pagination: { page: number; totalPages: number };
+		};
+		expect(clamped.pagination).toMatchObject({ page: 2, totalPages: 2 });
+
+		const filteredRes = await api.call(GET, {
+			path: '/api/integrations?action=conflict&page=2&limit=10',
+			user: { id: api.alice.id }
+		});
+		const filtered = (await filteredRes.json()) as {
+			activity: { action: string }[];
+			pagination: { page: number; pageSize: number; total: number; totalPages: number };
+		};
+		expect(filtered.pagination).toEqual({ page: 1, pageSize: 10, total: 3, totalPages: 1 });
+		expect(filtered.activity).toHaveLength(3);
 	});
 
 	it('isolates sync requests and dismisses across users', async () => {

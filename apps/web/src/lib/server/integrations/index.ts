@@ -68,6 +68,7 @@ export const integrationReportSchema = z.object({
 		.regex(/^[a-z0-9_-]+$/i, 'Provider must contain only letters, numbers, dashes, or underscores'),
 	instanceId: z.string().trim().min(1).max(64),
 	status: z.enum(INTEGRATION_STATUSES),
+	createdAt: timestampInput,
 	lastProbeAt: timestampInput,
 	lastRunAt: timestampInput,
 	lastAppliedAt: timestampInput,
@@ -94,6 +95,7 @@ export interface IntegrationInstanceSummary {
 	lastError: string | null;
 	conflicts: IntegrationConflict[];
 	syncRequestedAt: number | null;
+	createdAt: number | null;
 	updatedAt: number;
 }
 
@@ -113,16 +115,25 @@ export interface IntegrationActivitySummary {
 	occurredAt: number;
 }
 
+export interface IntegrationActivityPagination {
+	page: number;
+	pageSize: number;
+	total: number;
+	totalPages: number;
+}
+
 export interface IntegrationsOverview {
 	instances: IntegrationInstanceSummary[];
 	duplicateProviders: string[];
 	activity: IntegrationActivitySummary[];
+	pagination: IntegrationActivityPagination;
 }
 
 export interface IntegrationsOverviewFilters {
 	direction?: IntegrationDirection;
 	action?: IntegrationAction;
 	provider?: string;
+	page?: number;
 	limit?: number;
 }
 
@@ -251,12 +262,14 @@ export async function reportIntegrationRun(
 	}
 
 	const now = new Date();
+	const reportedCreatedAt = toDate(report.createdAt);
 	const instanceValues = {
 		userId: identity.userId,
 		apiTokenId: identity.tokenId,
 		provider,
 		instanceId,
 		status: report.status,
+		createdAt: reportedCreatedAt ?? now,
 		lastProbeAt: toDate(report.lastProbeAt),
 		lastRunAt: toDate(report.lastRunAt),
 		lastAppliedAt: toDate(report.lastAppliedAt),
@@ -278,6 +291,7 @@ export async function reportIntegrationRun(
 			set: {
 				apiTokenId: instanceValues.apiTokenId,
 				status: instanceValues.status,
+				...(reportedCreatedAt ? { createdAt: reportedCreatedAt } : {}),
 				lastProbeAt: instanceValues.lastProbeAt,
 				lastRunAt: instanceValues.lastRunAt,
 				lastAppliedAt: instanceValues.lastAppliedAt,
@@ -410,8 +424,11 @@ export async function listIntegrationsOverview(
 	userId: string,
 	filters: IntegrationsOverviewFilters = {}
 ): Promise<IntegrationsOverview> {
-	const limit = Math.min(Math.max(filters.limit ?? DEFAULT_ACTIVITY_LIMIT, 1), MAX_ACTIVITY_LIMIT);
-	const fetchLimit = Math.min(limit * 2, INTEGRATION_ACTIVITY_MAX);
+	const pageSize = Math.min(
+		Math.max(filters.limit ?? DEFAULT_ACTIVITY_LIMIT, 1),
+		MAX_ACTIVITY_LIMIT
+	);
+	const fetchLimit = INTEGRATION_ACTIVITY_MAX;
 
 	const instanceRows = await db
 		.select({
@@ -429,6 +446,7 @@ export async function listIntegrationsOverview(
 			lastError: integrationInstances.lastError,
 			conflicts: integrationInstances.conflicts,
 			syncRequestedAt: integrationInstances.syncRequestedAt,
+			createdAt: integrationInstances.createdAt,
 			updatedAt: integrationInstances.updatedAt
 		})
 		.from(integrationInstances)
@@ -451,6 +469,7 @@ export async function listIntegrationsOverview(
 		lastError: row.lastError ?? null,
 		conflicts: Array.isArray(row.conflicts) ? row.conflicts : [],
 		syncRequestedAt: row.syncRequestedAt?.getTime() ?? null,
+		createdAt: row.createdAt?.getTime() ?? null,
 		updatedAt: row.updatedAt.getTime()
 	}));
 
@@ -561,8 +580,15 @@ export async function listIntegrationsOverview(
 		}
 	}
 
+	rawItems.sort((a, b) => b.occurredAt - a.occurredAt || b.id.localeCompare(a.id));
+
+	const total = rawItems.length;
+	const totalPages = Math.max(1, Math.ceil(total / pageSize));
+	const page = Math.min(Math.max(filters.page ?? 1, 1), totalPages);
+	const pageItems = rawItems.slice((page - 1) * pageSize, page * pageSize);
+
 	const mediaIds = [
-		...new Set(rawItems.map((item) => item.mediaId).filter((id): id is string => id !== null))
+		...new Set(pageItems.map((item) => item.mediaId).filter((id): id is string => id !== null))
 	];
 	const mediaById = new Map<
 		string,
@@ -582,18 +608,20 @@ export async function listIntegrationsOverview(
 		for (const row of rows) mediaById.set(row.id, row);
 	}
 
-	const activity: IntegrationActivitySummary[] = rawItems
-		.map((item) => {
-			const ref = item.mediaId ? mediaById.get(item.mediaId) : undefined;
-			return {
-				...item,
-				title: ref?.title ?? item.title ?? null,
-				mediaType: ref?.type ?? null,
-				tmdbId: ref ? parseTmdbNumericId(ref.provider, ref.externalId) : null
-			};
-		})
-		.sort((a, b) => b.occurredAt - a.occurredAt)
-		.slice(0, limit);
+	const activity: IntegrationActivitySummary[] = pageItems.map((item) => {
+		const ref = item.mediaId ? mediaById.get(item.mediaId) : undefined;
+		return {
+			...item,
+			title: ref?.title ?? item.title ?? null,
+			mediaType: ref?.type ?? null,
+			tmdbId: ref ? parseTmdbNumericId(ref.provider, ref.externalId) : null
+		};
+	});
 
-	return { instances, duplicateProviders, activity };
+	return {
+		instances,
+		duplicateProviders,
+		activity,
+		pagination: { page, pageSize, total, totalPages }
+	};
 }

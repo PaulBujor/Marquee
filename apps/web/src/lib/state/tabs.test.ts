@@ -10,6 +10,7 @@ import {
 	isKeyboardOpen,
 	tabAction,
 	tabHref,
+	tabLinkHref,
 	type ScrollPhase
 } from './tabs';
 
@@ -100,13 +101,55 @@ describe('tabAction', () => {
 		});
 	});
 
-	it('scrolls to the top when re-tapping the current tab', () => {
+	it('scrolls to the top when re-tapping the current tab root', () => {
 		expect(tabAction({ ...base, id: 'timeline', currentPath: '/timeline', scrollY: 5000 })).toEqual(
 			{ kind: 'scroll-top', undoFrom: null }
 		);
 		expect(tabAction({ ...base, id: 'settings', currentPath: '/settings', scrollY: 5000 })).toEqual(
 			{ kind: 'scroll-top', undoFrom: null }
 		);
+		expect(
+			tabAction({ ...base, id: 'settings', currentPath: '/settings/', scrollY: 5000 })
+		).toEqual({ kind: 'scroll-top', undoFrom: null });
+	});
+
+	it('navigates back to the tab root when re-tapping on a nested route', () => {
+		expect(
+			tabAction({
+				...base,
+				id: 'settings',
+				currentPath: '/settings/integrations',
+				remembered: '/settings/integrations',
+				scrollY: 400
+			})
+		).toEqual({ kind: 'navigate-root', to: '/settings' });
+		expect(
+			tabAction({
+				...base,
+				id: 'settings',
+				currentPath: '/settings/integrations/',
+				remembered: '/settings/integrations'
+			})
+		).toEqual({ kind: 'navigate-root', to: '/settings' });
+	});
+
+	it('keeps remembered sub-page navigation when arriving from another tab or title page', () => {
+		expect(
+			tabAction({
+				...base,
+				id: 'settings',
+				currentPath: '/',
+				remembered: '/settings/integrations'
+			})
+		).toEqual({ kind: 'navigate', to: '/settings/integrations', focusSearch: false });
+		expect(
+			tabAction({
+				...base,
+				id: 'settings',
+				currentPath: '/title/movie/1',
+				remembered: '/settings/integrations'
+			})
+		).toEqual({ kind: 'navigate', to: '/settings/integrations', focusSearch: false });
 	});
 
 	it('offers an undo only on the dashboard, and only from far enough down', () => {
@@ -121,6 +164,25 @@ describe('tabAction', () => {
 		expect(
 			tabAction({ ...base, id: 'dashboard', currentPath: '/title/movie/1', scrollY: 3000 })
 		).toEqual({ kind: 'navigate', to: '/', focusSearch: false });
+	});
+});
+
+describe('tabLinkHref', () => {
+	it('points to the tab root while on a nested page of the same tab', () => {
+		expect(tabLinkHref('settings', '/settings/integrations', '/settings/integrations')).toBe(
+			'/settings'
+		);
+		expect(tabLinkHref('settings', '/settings/integrations/', '/settings/integrations')).toBe(
+			'/settings'
+		);
+	});
+
+	it('uses the remembered URL at the root or when coming from another route', () => {
+		expect(tabLinkHref('settings', '/', '/settings/integrations')).toBe('/settings/integrations');
+		expect(tabLinkHref('settings', '/title/movie/1', '/settings/integrations')).toBe(
+			'/settings/integrations'
+		);
+		expect(tabLinkHref('settings', '/settings', '/settings')).toBe('/settings');
 	});
 });
 

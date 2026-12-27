@@ -30,6 +30,7 @@ export interface IntegrationInstanceDTO {
 	lastError: string | null;
 	conflicts: IntegrationConflict[];
 	syncRequestedAt: number | null;
+	createdAt: number | null;
 	updatedAt: number;
 }
 
@@ -49,10 +50,18 @@ export interface IntegrationActivityDTO {
 	occurredAt: number;
 }
 
+export interface IntegrationActivityPagination {
+	page: number;
+	pageSize: number;
+	total: number;
+	totalPages: number;
+}
+
 export interface IntegrationsOverviewDTO {
 	instances: IntegrationInstanceDTO[];
 	duplicateProviders: string[];
 	activity: IntegrationActivityDTO[];
+	pagination: IntegrationActivityPagination;
 }
 
 export type ActivityFilter = 'all' | 'in' | 'out' | 'conflict';
@@ -66,6 +75,14 @@ export function formatProviderName(provider: string): string {
 		default:
 			return provider.charAt(0).toUpperCase() + provider.slice(1);
 	}
+}
+
+export function formatDateTime(timestamp: number | null): string {
+	if (timestamp === null) return 'Unknown';
+	return new Intl.DateTimeFormat(undefined, {
+		dateStyle: 'medium',
+		timeStyle: 'short'
+	}).format(new Date(timestamp));
 }
 
 export function formatRelativeTime(timestamp: number | null): string {
