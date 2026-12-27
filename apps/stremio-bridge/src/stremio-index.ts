@@ -14,7 +14,7 @@ import type { LibraryItem, MetaEntry } from './stremio';
  * Bumped when an entry stops saying what the merge reads, so a map recorded before the change is
  * rebuilt by one full pull instead of being trusted for the ids it cannot describe.
  */
-export const STREMIO_INDEX_VERSION = 1;
+export const STREMIO_INDEX_VERSION = 2;
 
 /**
  * The most ids one `datastoreGet` may carry. The id list is a request body, so this is what keeps a
@@ -37,6 +37,10 @@ export interface StremioIndexEntry {
 	watched: string;
 	/** The last video played, kept with the rest of the item's state. */
 	video_id: string;
+	/** Movie completion counter from `state.timesWatched`. */
+	timesWatched: number;
+	/** Movie completion flag from `state.flaggedWatched`. */
+	flaggedWatched: number;
 }
 
 /** Per item, by id. For a pass that reads by id, this map *is* "Stremio now". */
@@ -76,8 +80,22 @@ function isEntry(value: unknown): value is StremioIndexEntry {
 		typeof entry.temp === 'boolean' &&
 		typeof entry.watched === 'string' &&
 		typeof entry.video_id === 'string' &&
+		typeof entry.timesWatched === 'number' &&
+		Number.isFinite(entry.timesWatched) &&
+		typeof entry.flaggedWatched === 'number' &&
+		Number.isFinite(entry.flaggedWatched) &&
 		TYPES.includes(entry.type as StremioItem['type'])
 	);
+}
+
+/** True when Stremio's change index cannot be assumed identical to the stored map. */
+export function stremioMetaChanged(previous: StremioIndex | null, meta: MetaEntry[]): boolean {
+	if (previous === null) return true;
+	if (meta.length !== Object.keys(previous).length) return true;
+	for (const [id, mtime] of meta) {
+		if (previous[id]?.mtime !== mtime) return true;
+	}
+	return false;
 }
 
 /**
@@ -109,7 +127,14 @@ export function changedIds(
 		// in Marquee is retained by the union, so re-reading the item every pass would be a no-op.
 		const agreedSet = new Set(agreed.watched);
 		const marqueeAddedWatch = title.watched.some((key) => !agreedSet.has(key));
-		if (!entry.temp && title.removed === agreed.removed && !marqueeAddedWatch) continue;
+		const needsMovieUpgrade =
+			title.type === 'movie' &&
+			title.watched.includes(title.id) &&
+			entry.timesWatched === 0 &&
+			entry.flaggedWatched === 0 &&
+			entry.watched !== '';
+		if (!entry.temp && title.removed === agreed.removed && !marqueeAddedWatch && !needsMovieUpgrade)
+			continue;
 		ids.add(title.id);
 	}
 
@@ -161,7 +186,9 @@ function entryOf(item: LibraryItem, mtime: number): StremioIndexEntry {
 		// An item never played carries no field at all, which reads as the empty watched set — the same
 		// reading the merge gives an empty string.
 		watched: item.state?.watched ?? '',
-		video_id: item.state?.video_id ?? ''
+		video_id: item.state?.video_id ?? '',
+		timesWatched: item.state?.timesWatched ?? 0,
+		flaggedWatched: item.state?.flaggedWatched ?? 0
 	};
 }
 
@@ -172,6 +199,11 @@ function itemOf(id: string, entry: StremioIndexEntry): StremioItem {
 		type: entry.type,
 		temp: entry.temp,
 		removed: entry.removed,
-		state: { watched: entry.watched }
+		state: {
+			watched: entry.watched,
+			video_id: entry.video_id,
+			timesWatched: entry.timesWatched,
+			flaggedWatched: entry.flaggedWatched
+		}
 	};
 }

@@ -31,6 +31,7 @@ import {
 } from './reconcile';
 import {
 	type LibraryItem,
+	type MetaEntry,
 	type StremioClient,
 	datastoreGet,
 	datastoreMeta,
@@ -120,6 +121,11 @@ export interface PassInput {
 	marquee: MarqueeClient;
 	/** Compute the whole plan and apply none of it — how a deployment is observed before it writes. */
 	dryRun?: boolean;
+	/** Already-fetched `datastoreMeta` and stored index from the caller's probe, avoiding a duplicate read. */
+	prefetched?: {
+		meta: MetaEntry[];
+		index: StremioIndex | null;
+	};
 }
 
 export interface PassResult {
@@ -149,8 +155,8 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 	// The change index, `[[id, mtime], …]`: one entry per stored item. Compared with the map the last
 	// pass recorded, it names the items that moved; the map itself supplies the rest of Stremio's side,
 	// so a settled library costs one call where a pass used to read every title.
-	const meta = await datastoreMeta(input.stremio);
-	const previous = await input.stremioIndex.read();
+	const meta = input.prefetched ? input.prefetched.meta : await datastoreMeta(input.stremio);
+	const previous = input.prefetched ? input.prefetched.index : await input.stremioIndex.read();
 	const ids = previous === null ? null : changedIds(previous, meta, adapted.titles, input.snapshot);
 
 	const items =
@@ -255,7 +261,9 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 				removed: item.removed,
 				temp: item.temp,
 				watched: item.state?.watched ?? '',
-				video_id: item.state?.video_id ?? ''
+				video_id: item.state?.video_id ?? '',
+				timesWatched: item.state?.timesWatched ?? 0,
+				flaggedWatched: item.state?.flaggedWatched ?? 0
 			};
 		}
 		await input.stremioIndex.write(side.index);
@@ -277,7 +285,8 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 	// grown, so it is looked up again once. One fetched this pass is not dropped: it is current, so
 	// asking a second time gets the same answer and only spends the budget.
 	await input.orderings.write(fetched);
-	await input.orderings.drop(plan.staleOrderings.filter((id) => known.has(id)));
+	const droppedOrderings = plan.staleOrderings.filter((id) => known.has(id));
+	await input.orderings.drop(droppedOrderings);
 	if (!missesEqual(previousMisses, creates.misses)) {
 		await input.misses.write(creates.misses);
 	}
@@ -298,12 +307,14 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 		snapshot: plan.snapshot,
 		plan: null,
 		// A create or write the subrequest/look-up ceiling left over is work owed, exactly like `WRITES_MAX`.
+		// A dropped stale ordering also needs a follow-up pass to refetch the updated catalogue list.
 		truncated:
 			plan.truncated ||
 			creates.deferred > 0 ||
 			orderingsTruncated ||
 			budgetTruncated ||
-			retryableFailure,
+			retryableFailure ||
+			droppedOrderings.length > 0,
 		counts: {
 			applied: keptPuts.length + keptCreates.length + commands.applied,
 			created: keptCreates.length,
@@ -435,15 +446,27 @@ function createItem(
 	const universe = new Set(keys);
 	const watched = title.watched.filter((key) => universe.has(key));
 
+	const isMovie = title.type === 'movie';
+	const isWatched = watched.length > 0;
+	const state = isMovie
+		? {
+				watched: '',
+				video_id: title.id,
+				timesWatched: isWatched ? 1 : 0,
+				flaggedWatched: isWatched ? 1 : 0,
+				...(isWatched ? { lastWatched: now, timeOffset: 0 } : {})
+			}
+		: { watched: encode(keys, watched), video_id: keys[0] ?? title.id };
+
 	const item: LibraryItem = {
 		_id: title.id,
 		name: meta.name,
-		type: title.type === 'movie' ? 'movie' : 'series',
+		type: isMovie ? 'movie' : 'series',
 		removed: false,
 		temp: false,
 		_ctime: now,
 		_mtime: now,
-		state: { watched: encode(keys, watched), video_id: keys[0] ?? title.id }
+		state
 	};
 
 	if (meta.poster) {
@@ -590,7 +613,9 @@ function indexesEqual(a: StremioIndex | null, b: StremioIndex): boolean {
 			left.removed === right.removed &&
 			left.temp === right.temp &&
 			left.watched === right.watched &&
-			left.video_id === right.video_id
+			left.video_id === right.video_id &&
+			left.timesWatched === right.timesWatched &&
+			left.flaggedWatched === right.flaggedWatched
 		);
 	});
 }

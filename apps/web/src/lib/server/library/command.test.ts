@@ -230,6 +230,58 @@ describe('applyLibraryCommand', () => {
 		expect(neverWatched).toEqual([]);
 	});
 
+	it('transitions a tracked want_to_watch show to watching when episodes are watched', async () => {
+		const db = createTestDb();
+		await seed(db);
+		await track(db, U1, SHOW, { status: 'want_to_watch' });
+
+		const events = await run(db, SHOW, { episodes: [{ season: 1, episode: 1, watched: true }] });
+
+		expect(events.map((e) => [e.type, e.payload])).toEqual([
+			['tracking.status_changed', { status: 'watching' }],
+			['episode.watched', { season: 1, episode: 1 }]
+		]);
+		expect(await state(db, U1, SHOW)).toMatchObject({ status: 'watching', watched: ['1x1'] });
+	});
+
+	it('does not override completed, did_not_finish, or an explicit status on episode watches', async () => {
+		const db = createTestDb();
+		await seed(db);
+		await track(db, U1, SHOW, { status: 'did_not_finish' });
+
+		const dnfEvents = await run(db, SHOW, { episodes: [{ season: 1, episode: 1, watched: true }] });
+		expect(dnfEvents.map((e) => e.type)).toEqual(['episode.watched']);
+		expect(await state(db, U1, SHOW)).toMatchObject({ status: 'did_not_finish' });
+
+		const completedShow = 'show-2';
+		await db
+			.insert(media)
+			.values({ id: completedShow, externalId: 'tmdb/tv/2', type: 'show', title: 'Done Show' });
+		await track(db, U1, completedShow, { status: 'completed' });
+
+		const completedEvents = await run(db, completedShow, {
+			episodes: [{ season: 1, episode: 1, watched: true }]
+		});
+		expect(completedEvents.map((e) => e.type)).toEqual(['episode.watched']);
+		expect(await state(db, U1, completedShow)).toMatchObject({ status: 'completed' });
+
+		const explicitShow = 'show-3';
+		await db
+			.insert(media)
+			.values({ id: explicitShow, externalId: 'tmdb/tv/3', type: 'show', title: 'Explicit Show' });
+		await track(db, U1, explicitShow, { status: 'want_to_watch' });
+
+		const explicitEvents = await run(db, explicitShow, {
+			status: 'completed',
+			episodes: [{ season: 1, episode: 1, watched: true }]
+		});
+		expect(explicitEvents.map((e) => [e.type, e.payload])).toEqual([
+			['tracking.status_changed', { status: 'completed' }],
+			['episode.watched', { season: 1, episode: 1 }]
+		]);
+		expect(await state(db, U1, explicitShow)).toMatchObject({ status: 'completed' });
+	});
+
 	it('applies an independent mix of fields onto the projected state', async () => {
 		const db = createTestDb();
 		await seed(db);

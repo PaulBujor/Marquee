@@ -43,7 +43,13 @@ import {
 } from './pass-schedule';
 import type { Snapshot } from './reconcile';
 import { applyInbound, type InboundMessage, type Outcome } from './queue';
-import { STREMIO_INDEX_VERSION, type StremioIndex, readIndexRecord } from './stremio-index';
+import { type MetaEntry, datastoreMeta } from './stremio';
+import {
+	STREMIO_INDEX_VERSION,
+	type StremioIndex,
+	readIndexRecord,
+	stremioMetaChanged
+} from './stremio-index';
 
 const STATUS_KEY = 'status';
 const SNAPSHOT_KEY = 'snapshot';
@@ -286,14 +292,18 @@ export class HandleRoom extends DurableObject<Env> {
 		try {
 			const sequence = await readSyncState(marquee);
 
-			// The cheap path: nothing on Marquee's side has moved since the last pass, so a pass would
-			// find nothing and neither the library nor Stremio is read. A nudge skips even this — a change
-			// made in Stremio is a stronger signal than a watermark, which it never moves.
+			// The cheap path: check both Marquee's event watermark and Stremio's change index before
+			// running a full pass, so Stremio-side playback updates are picked up without waiting for an
+			// unrelated Marquee edit. A nudge skips this check and forces a pass regardless.
 			const planned = await this.ctx.storage.get<number>(SEQUENCE_KEY);
-			if (!passOwed(forced, planned, sequence))
+			const marqueeChanged = passOwed(forced, planned, sequence);
+			const stremio = { stremioApi: this.env.STREMIO_API_URL, authKey: bridge.stremioAuthKey };
+			const indexStore = stremioIndexStore(this.ctx.storage);
+			const [previousIndex, meta] = await Promise.all([indexStore.read(), datastoreMeta(stremio)]);
+			if (!marqueeChanged && !stremioMetaChanged(previousIndex, meta))
 				return { kind: 'probe', result: null, blocked: null, probed: true };
 
-			const result = await this.reconcile(bridge);
+			const result = await this.reconcile(bridge, { meta, index: previousIndex });
 			// Recorded only for a pass that returned: one that threw must leave the watermark where it was,
 			// or the change it failed to apply would read as settled until Marquee's next write.
 			await this.ctx.storage.put(SEQUENCE_KEY, sequence);
@@ -312,7 +322,10 @@ export class HandleRoom extends DurableObject<Env> {
 	}
 
 	/** One reconcile pass, and the agreement it earns: the whole of what a pass needs from workerd. */
-	private async reconcile(bridge: BridgeRecord): Promise<PassResult> {
+	private async reconcile(
+		bridge: BridgeRecord,
+		prefetched?: { meta: MetaEntry[]; index: StremioIndex | null }
+	): Promise<PassResult> {
 		const result = await reconcilePass({
 			snapshot: await readSnapshot(this.ctx.storage),
 			orderings: orderingStore(this.ctx.storage),
@@ -321,7 +334,8 @@ export class HandleRoom extends DurableObject<Env> {
 			stremio: { stremioApi: this.env.STREMIO_API_URL, authKey: bridge.stremioAuthKey },
 			cinemeta: { cinemetaApi: CINEMETA_API_URL },
 			marquee: { fetcher: this.env.MARQUEE, token: bridge.marqueeToken },
-			dryRun: this.env.DRY_RUN === '1'
+			dryRun: this.env.DRY_RUN === '1',
+			prefetched
 		});
 
 		// Recorded once the writes have gone out: a pass that threw records nothing, and the next one
