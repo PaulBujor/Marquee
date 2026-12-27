@@ -12,30 +12,39 @@
 
 	let { data }: { data: PageData } = $props();
 
+	const ACTIVITY_PAGE_SIZE = 10;
+
 	const section = settingsSection('integrations');
 	const online = $derived(sync.online);
 
 	let overview = $state<IntegrationsOverviewDTO>({
 		instances: [],
 		duplicateProviders: [],
-		activity: []
+		activity: [],
+		pagination: { page: 1, pageSize: ACTIVITY_PAGE_SIZE, total: 0, totalPages: 1 }
 	});
 	let filter = $state<ActivityFilter>('all');
+	let currentPage = $state(1);
 	let loading = $state(true);
 	let refreshing = $state(false);
 	let error = $state<string | null>(null);
 
-	function buildQuery(activeFilter: ActivityFilter): string {
+	function buildQuery(activeFilter: ActivityFilter, activePage: number): string {
+		const base = `page=${activePage}&limit=${ACTIVITY_PAGE_SIZE}`;
 		if (activeFilter === 'in' || activeFilter === 'out') {
-			return `/api/integrations?direction=${activeFilter}`;
+			return `/api/integrations?${base}&direction=${activeFilter}`;
 		}
 		if (activeFilter === 'conflict') {
-			return '/api/integrations?action=conflict';
+			return `/api/integrations?${base}&action=conflict`;
 		}
-		return '/api/integrations';
+		return `/api/integrations?${base}`;
 	}
 
-	async function loadOverview(activeFilter: ActivityFilter = filter, isRefresh = false) {
+	async function loadOverview(
+		activeFilter: ActivityFilter = filter,
+		activePage: number = currentPage,
+		isRefresh = false
+	) {
 		if (!online) {
 			loading = false;
 			refreshing = false;
@@ -44,13 +53,14 @@
 		if (isRefresh) refreshing = true;
 		error = null;
 		try {
-			const res = await fetch(buildQuery(activeFilter));
+			const res = await fetch(buildQuery(activeFilter, activePage));
 			if (res.status === 401) {
 				session.expire('integrations');
 				return;
 			}
 			if (!res.ok) throw new Error(String(res.status));
 			overview = (await res.json()) as IntegrationsOverviewDTO;
+			currentPage = overview.pagination.page;
 		} catch {
 			error = "Couldn't load your integrations right now.";
 		} finally {
@@ -65,7 +75,13 @@
 
 	function handleFilterChange(next: ActivityFilter) {
 		filter = next;
-		void loadOverview(next, true);
+		currentPage = 1;
+		void loadOverview(next, 1, true);
+	}
+
+	function handlePageChange(nextPage: number) {
+		currentPage = nextPage;
+		void loadOverview(filter, nextPage, true);
 	}
 
 	async function handleSyncNow(id: string) {
@@ -83,7 +99,7 @@
 						: "Couldn't request a sync right now.";
 				return;
 			}
-			await loadOverview(filter, true);
+			await loadOverview(filter, currentPage, true);
 		} catch {
 			error = "Couldn't request a sync right now.";
 		}
@@ -101,7 +117,7 @@
 				error = "Couldn't disconnect that integration.";
 				return;
 			}
-			await loadOverview(filter, true);
+			await loadOverview(filter, currentPage, true);
 		} catch {
 			error = "Couldn't disconnect that integration right now.";
 		}
@@ -119,7 +135,7 @@
 				error = "Couldn't dismiss that integration.";
 				return;
 			}
-			await loadOverview(filter, true);
+			await loadOverview(filter, currentPage, true);
 		} catch {
 			error = "Couldn't dismiss that integration right now.";
 		}
@@ -146,12 +162,14 @@
 
 	<SyncActivityCard
 		activity={overview.activity}
+		pagination={overview.pagination}
 		{filter}
 		{loading}
 		{refreshing}
 		{online}
 		onFilterChange={handleFilterChange}
-		onRefresh={() => void loadOverview(filter, true)}
+		onPageChange={handlePageChange}
+		onRefresh={() => void loadOverview(filter, currentPage, true)}
 	/>
 
 	<StremioIntegrationCard email={data.user.email} bridgeUrl={data.stremioBridgeUrl} />

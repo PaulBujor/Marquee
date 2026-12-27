@@ -76,10 +76,12 @@ describe('POST /api/v1/integrations/report', () => {
 	});
 
 	it('upserts the instance without overwriting syncRequestedAt', async () => {
+		const createdAt = '2025-12-05T18:24:13.000Z';
 		const firstRes = await postReport({
 			provider: 'Stremio',
 			instanceId: 'sbr_12345678',
 			status: 'ok',
+			createdAt,
 			lastRunAt: '2026-01-01T10:00:00.000Z',
 			lastCounts: { applied: 2, created: 1, conflicted: 0, skipped: 3 }
 		});
@@ -114,6 +116,34 @@ describe('POST /api/v1/integrations/report', () => {
 			conflicts: [{ id: 'tt0133093', reason: 'no-video-keys' }]
 		});
 		expect(row.syncRequestedAt?.getTime()).toBe(requestedAt.getTime());
+		expect(row.createdAt?.getTime()).toBe(Date.parse(createdAt));
+	});
+
+	it('backfills a null createdAt when a later report supplies one', async () => {
+		const id = 'legacy-inst';
+		await api.db.insert(integrationInstances).values({
+			id,
+			userId: api.alice.id,
+			provider: 'stremio',
+			instanceId: 'sbr_legacy01',
+			status: 'ok',
+			createdAt: null
+		});
+
+		const pairedAt = '2025-11-01T08:00:00.000Z';
+		const res = await postReport({
+			provider: 'stremio',
+			instanceId: 'sbr_legacy01',
+			status: 'ok',
+			createdAt: pairedAt
+		});
+		expect(res.status).toBe(200);
+
+		const [row] = await api.db
+			.select({ createdAt: integrationInstances.createdAt })
+			.from(integrationInstances)
+			.where(eq(integrationInstances.id, id));
+		expect(row.createdAt?.getTime()).toBe(Date.parse(pairedAt));
 	});
 
 	it('resolves IMDb externalId to mediaId and prunes activity to the newest 150 rows', async () => {

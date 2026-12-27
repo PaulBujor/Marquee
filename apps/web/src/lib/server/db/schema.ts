@@ -267,6 +267,7 @@ export const integrationInstances = sqliteTable(
 		lastError: text('last_error'),
 		conflicts: text('conflicts', { mode: 'json' }).$type<IntegrationConflict[]>(),
 		syncRequestedAt: integer('sync_requested_at', { mode: 'timestamp' }),
+		createdAt: integer('created_at', { mode: 'timestamp' }),
 		updatedAt: integer('updated_at', { mode: 'timestamp' })
 			.notNull()
 			.$defaultFn(() => new Date())

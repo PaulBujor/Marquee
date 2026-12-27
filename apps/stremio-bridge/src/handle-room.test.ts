@@ -1026,7 +1026,8 @@ describe('integration reporting and sync-now', () => {
 		expect(upstream.reports[0]).toMatchObject({
 			provider: 'stremio',
 			instanceId: HANDLE.slice(0, 12),
-			status: 'ok'
+			status: 'ok',
+			createdAt: record.createdAt
 		});
 		expect(JSON.stringify(upstream.reports[0])).not.toContain(HANDLE);
 	});

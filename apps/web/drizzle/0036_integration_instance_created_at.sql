@@ -1,0 +1,1 @@
+ALTER TABLE `integration_instances` ADD `created_at` integer;

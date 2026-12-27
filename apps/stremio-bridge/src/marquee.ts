@@ -108,6 +108,7 @@ export interface IntegrationReport {
 	provider: string;
 	instanceId: string;
 	status: IntegrationStatus;
+	createdAt?: string | null;
 	lastProbeAt?: string | null;
 	lastRunAt?: string | null;
 	lastAppliedAt?: string | null;

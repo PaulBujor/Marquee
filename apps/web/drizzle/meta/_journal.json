@@ -253,6 +253,13 @@
       "when": 1798362350122,
       "tag": "0035_integrations_hub",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1798366113023,
+      "tag": "0036_integration_instance_created_at",
+      "breakpoints": true
     }
   ]
 }

@@ -26,10 +26,16 @@ export const TABS: readonly TabDef[] = [
 	{ id: 'search', label: 'Search', path: TAB_PATHS.search }
 ];
 
+/** Normalizes an empty path to `/` and strips a trailing slash on nested routes. */
+function normalizePath(pathname: string): string {
+	const trimmed = pathname.length > 1 && pathname.endsWith('/') ? pathname.slice(0, -1) : pathname;
+	return trimmed === '' ? '/' : trimmed;
+}
+
 /** Which tab owns a pathname, or null for a route that isn't a tab (a title page, login). */
 export function activeTab(pathname: string): TabId | null {
-	const path = pathname.length > 1 && pathname.endsWith('/') ? pathname.slice(0, -1) : pathname;
-	if (path === '' || path === '/') return 'dashboard';
+	const path = normalizePath(pathname);
+	if (path === '/') return 'dashboard';
 	for (const tab of TABS) {
 		if (tab.path === '/') continue;
 		if (path === tab.path || path.startsWith(`${tab.path}/`)) return tab.id;
@@ -48,11 +54,23 @@ export function tabHref(id: TabId, remembered: string | null): string {
 	return activeTab(remembered.split('?', 1)[0]) === id ? remembered : root;
 }
 
+/**
+ * The anchor `href` for a tab: when already on a nested page under that tab, point at the tab's
+ * root so preload and unmodified links match `tabAction`'s re-tap behaviour.
+ */
+export function tabLinkHref(id: TabId, currentPath: string, remembered: string | null): string {
+	if (activeTab(currentPath) === id && normalizePath(currentPath) !== TAB_PATHS[id]) {
+		return TAB_PATHS[id];
+	}
+	return tabHref(id, remembered);
+}
+
 /** Below this scroll offset a re-tap isn't worth offering an undo for. */
 export const SCROLL_UNDO_MIN = 400;
 
 export type TabAction =
 	| { kind: 'navigate'; to: string; focusSearch: boolean }
+	| { kind: 'navigate-root'; to: string }
 	| { kind: 'scroll-top'; undoFrom: number | null }
 	| { kind: 'focus-search' };
 
@@ -68,8 +86,9 @@ export interface TabActionInput {
 }
 
 /**
- * What tapping a tab should do. Tapping a tab you're not on navigates; tapping the one you're
- * already on acts on the page instead — search focuses its field (no double tap needed), everything
+ * What tapping a tab should do. Tapping a tab you're not on navigates to its remembered URL (or
+ * root). Tapping the tab you're already on pops back to its root when on a nested route (e.g.
+ * `/settings/integrations` → `/settings`); at the root, search focuses its field and everything
  * else scrolls to the top. Only the dashboard offers to undo that scroll, and only from far enough
  * down to be worth rebuilding: its position is expensive (deep pagination + filters), while the
  * other destinations are cheap to scroll back through.
@@ -77,6 +96,9 @@ export interface TabActionInput {
 export function tabAction({ id, currentPath, remembered, scrollY }: TabActionInput): TabAction {
 	if (activeTab(currentPath) !== id) {
 		return { kind: 'navigate', to: tabHref(id, remembered), focusSearch: id === 'search' };
+	}
+	if (normalizePath(currentPath) !== TAB_PATHS[id]) {
+		return { kind: 'navigate-root', to: TAB_PATHS[id] };
 	}
 	if (id === 'search') return { kind: 'focus-search' };
 	const undoFrom = id === 'dashboard' && scrollY >= SCROLL_UNDO_MIN ? scrollY : null;

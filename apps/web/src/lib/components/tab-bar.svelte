@@ -3,6 +3,7 @@
 	import { afterNavigate } from '$app/navigation';
 	import { page } from '$app/state';
 	import { prefersReducedMotion } from 'svelte/motion';
+	import { navigate } from '#lib/client/navigate.js';
 	import { tabs } from '#lib/state/tabs.svelte.js';
 	import {
 		TABS,
@@ -11,6 +12,7 @@
 		initialScrollPhase,
 		isKeyboardOpen,
 		tabAction,
+		tabLinkHref,
 		type ScrollPhase,
 		type TabDef,
 		type TabId
@@ -124,6 +126,10 @@
 		}
 
 		event.preventDefault();
+		if (action.kind === 'navigate-root') {
+			void navigate(action.to);
+			return;
+		}
 		if (action.kind === 'focus-search') {
 			tabs.requestSearchFocus();
 			return;
@@ -152,7 +158,7 @@
 				carries a query string, which drops resolve()'s branded type; `tabHref` has already
 				validated the value as an own-tab, same-origin path. -->
 				<a
-					href={tabs.href(def.id)}
+					href={tabLinkHref(def.id, page.url.pathname, tabs.href(def.id))}
 					data-sveltekit-noscroll
 					aria-current={current === def.id ? 'page' : undefined}
 					onclick={(event) => onTabClick(event, def)}

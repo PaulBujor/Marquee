@@ -10,6 +10,7 @@
 	import UnlinkIcon from '@lucide/svelte/icons/unlink';
 	import XIcon from '@lucide/svelte/icons/x';
 	import {
+		formatDateTime,
 		formatProviderName,
 		formatRelativeTime,
 		type IntegrationInstanceDTO,
@@ -211,7 +212,11 @@
 							</div>
 						</div>
 
-						<div class="grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-3">
+						<div class="grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-4">
+							<div>
+								<span class="text-muted-foreground">Created:</span>
+								<span class="ml-1 text-foreground">{formatDateTime(instance.createdAt)}</span>
+							</div>
 							<div>
 								<span class="text-muted-foreground">Last checked:</span>
 								<span class="ml-1 text-foreground">{formatRelativeTime(instance.lastProbeAt)}</span>

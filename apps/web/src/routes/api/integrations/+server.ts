@@ -26,6 +26,10 @@ export const GET: RequestHandler = async ({ locals, url }) => {
 
 	const provider = url.searchParams.get('provider')?.trim() || undefined;
 
+	const rawPage = url.searchParams.get('page');
+	const parsedPage = rawPage ? Number.parseInt(rawPage, 10) : NaN;
+	const page = Number.isFinite(parsedPage) ? parsedPage : undefined;
+
 	const rawLimit = url.searchParams.get('limit');
 	const parsedLimit = rawLimit ? Number.parseInt(rawLimit, 10) : NaN;
 	const limit = Number.isFinite(parsedLimit) ? parsedLimit : undefined;
@@ -34,6 +38,7 @@ export const GET: RequestHandler = async ({ locals, url }) => {
 		direction,
 		action,
 		provider,
+		page,
 		limit
 	});
 	return json(overview, { headers: NO_STORE });
