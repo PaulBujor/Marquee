@@ -217,6 +217,103 @@ export type EmailChangeToken = typeof emailChangeTokens.$inferSelect;
 export type Passkey = typeof passkeys.$inferSelect;
 export type ApiToken = typeof apiTokens.$inferSelect;
 
+export const INTEGRATION_STATUSES = ['ok', 'error', 'auth_failed'] as const;
+export type IntegrationStatus = (typeof INTEGRATION_STATUSES)[number];
+
+export const INTEGRATION_DIRECTIONS = ['in', 'out'] as const;
+export type IntegrationDirection = (typeof INTEGRATION_DIRECTIONS)[number];
+
+export const INTEGRATION_ACTIONS = [
+	'added',
+	'watched',
+	'unwatched',
+	'removed',
+	'created',
+	'updated',
+	'conflict'
+] as const;
+export type IntegrationAction = (typeof INTEGRATION_ACTIONS)[number];
+
+export interface IntegrationCounts {
+	applied: number;
+	created: number;
+	conflicted: number;
+	skipped: number;
+}
+
+export interface IntegrationConflict {
+	id: string;
+	reason: string;
+}
+
+/** One connected external integration instance (e.g. a Stremio bridge handle) reporting health and sync requests. */
+export const integrationInstances = sqliteTable(
+	'integration_instances',
+	{
+		id: text('id')
+			.primaryKey()
+			.$defaultFn(() => crypto.randomUUID()),
+		userId: text('user_id')
+			.notNull()
+			.references(() => users.id, { onDelete: 'cascade' }),
+		apiTokenId: text('api_token_id').references(() => apiTokens.id, { onDelete: 'set null' }),
+		provider: text('provider').notNull(),
+		instanceId: text('instance_id').notNull(),
+		status: text('status', { enum: INTEGRATION_STATUSES }).notNull().default('ok'),
+		lastProbeAt: integer('last_probe_at', { mode: 'timestamp' }),
+		lastRunAt: integer('last_run_at', { mode: 'timestamp' }),
+		lastAppliedAt: integer('last_applied_at', { mode: 'timestamp' }),
+		lastCounts: text('last_counts', { mode: 'json' }).$type<IntegrationCounts>(),
+		lastError: text('last_error'),
+		conflicts: text('conflicts', { mode: 'json' }).$type<IntegrationConflict[]>(),
+		syncRequestedAt: integer('sync_requested_at', { mode: 'timestamp' }),
+		updatedAt: integer('updated_at', { mode: 'timestamp' })
+			.notNull()
+			.$defaultFn(() => new Date())
+	},
+	(table) => [
+		uniqueIndex('integration_instances_user_provider_instance_idx').on(
+			table.userId,
+			table.provider,
+			table.instanceId
+		),
+		index('integration_instances_user_id_idx').on(table.userId),
+		index('integration_instances_api_token_id_idx').on(table.apiTokenId)
+	]
+);
+
+/** Outbound writes and conflicts reported by connected integration instances. Inbound writes come from `events`. */
+export const integrationActivity = sqliteTable(
+	'integration_activity',
+	{
+		id: text('id')
+			.primaryKey()
+			.$defaultFn(() => crypto.randomUUID()),
+		userId: text('user_id')
+			.notNull()
+			.references(() => users.id, { onDelete: 'cascade' }),
+		apiTokenId: text('api_token_id').references(() => apiTokens.id, { onDelete: 'set null' }),
+		provider: text('provider').notNull(),
+		instanceId: text('instance_id').notNull(),
+		direction: text('direction', { enum: INTEGRATION_DIRECTIONS }).notNull(),
+		action: text('action', { enum: INTEGRATION_ACTIONS }).notNull(),
+		mediaId: text('media_id'),
+		externalId: text('external_id'),
+		title: text('title'),
+		detail: text('detail'),
+		occurredAt: integer('occurred_at', { mode: 'timestamp' })
+			.notNull()
+			.$defaultFn(() => new Date())
+	},
+	(table) => [
+		index('integration_activity_user_occurred_idx').on(table.userId, table.occurredAt),
+		index('integration_activity_api_token_id_idx').on(table.apiTokenId)
+	]
+);
+
+export type IntegrationInstanceRow = typeof integrationInstances.$inferSelect;
+export type IntegrationActivityRow = typeof integrationActivity.$inferSelect;
+
 // Unlike `users`, these tables have no `updated_at` trigger: every write flows through projection code, which sets the LWW clocks explicitly.
 
 /** `id` is client-minted and untrusted, so the PK is `(user_id, id)` — a forged UUID can't collide with another user's event. */

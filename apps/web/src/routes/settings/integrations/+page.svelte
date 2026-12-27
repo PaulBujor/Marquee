@@ -1,12 +1,129 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
+	import { sync } from '#lib/client/sync/engine.svelte.js';
+	import { session } from '#lib/client/session.svelte.js';
 	import { settingsSection } from '#lib/settings/sections.js';
 	import SettingsHeader from '../settings-header.svelte';
 	import StremioIntegrationCard from '../stremio-integration-card.svelte';
+	import ConnectedIntegrationsCard from './connected-integrations-card.svelte';
+	import SyncActivityCard from './sync-activity-card.svelte';
+	import type { ActivityFilter, IntegrationsOverviewDTO } from './types';
 	import type { PageData } from './$types';
 
 	let { data }: { data: PageData } = $props();
 
 	const section = settingsSection('integrations');
+	const online = $derived(sync.online);
+
+	let overview = $state<IntegrationsOverviewDTO>({
+		instances: [],
+		duplicateProviders: [],
+		activity: []
+	});
+	let filter = $state<ActivityFilter>('all');
+	let loading = $state(true);
+	let refreshing = $state(false);
+	let error = $state<string | null>(null);
+
+	function buildQuery(activeFilter: ActivityFilter): string {
+		if (activeFilter === 'in' || activeFilter === 'out') {
+			return `/api/integrations?direction=${activeFilter}`;
+		}
+		if (activeFilter === 'conflict') {
+			return '/api/integrations?action=conflict';
+		}
+		return '/api/integrations';
+	}
+
+	async function loadOverview(activeFilter: ActivityFilter = filter, isRefresh = false) {
+		if (!online) {
+			loading = false;
+			refreshing = false;
+			return;
+		}
+		if (isRefresh) refreshing = true;
+		error = null;
+		try {
+			const res = await fetch(buildQuery(activeFilter));
+			if (res.status === 401) {
+				session.expire('integrations');
+				return;
+			}
+			if (!res.ok) throw new Error(String(res.status));
+			overview = (await res.json()) as IntegrationsOverviewDTO;
+		} catch {
+			error = "Couldn't load your integrations right now.";
+		} finally {
+			loading = false;
+			refreshing = false;
+		}
+	}
+
+	onMount(() => {
+		void loadOverview();
+	});
+
+	function handleFilterChange(next: ActivityFilter) {
+		filter = next;
+		void loadOverview(next, true);
+	}
+
+	async function handleSyncNow(id: string) {
+		error = null;
+		try {
+			const res = await fetch(`/api/integrations/${id}/sync`, { method: 'POST' });
+			if (res.status === 401) {
+				session.expire('integrations');
+				return;
+			}
+			if (!res.ok) {
+				error =
+					res.status === 404
+						? 'That integration could not be found.'
+						: "Couldn't request a sync right now.";
+				return;
+			}
+			await loadOverview(filter, true);
+		} catch {
+			error = "Couldn't request a sync right now.";
+		}
+	}
+
+	async function handleDisconnect(apiTokenId: string) {
+		error = null;
+		try {
+			const res = await fetch(`/api/tokens/${apiTokenId}`, { method: 'DELETE' });
+			if (res.status === 401) {
+				session.expire('integrations');
+				return;
+			}
+			if (!res.ok && res.status !== 404) {
+				error = "Couldn't disconnect that integration.";
+				return;
+			}
+			await loadOverview(filter, true);
+		} catch {
+			error = "Couldn't disconnect that integration right now.";
+		}
+	}
+
+	async function handleDismiss(id: string) {
+		error = null;
+		try {
+			const res = await fetch(`/api/integrations/${id}`, { method: 'DELETE' });
+			if (res.status === 401) {
+				session.expire('integrations');
+				return;
+			}
+			if (!res.ok && res.status !== 404) {
+				error = "Couldn't dismiss that integration.";
+				return;
+			}
+			await loadOverview(filter, true);
+		} catch {
+			error = "Couldn't dismiss that integration right now.";
+		}
+	}
 </script>
 
 <svelte:head>
@@ -15,8 +132,27 @@
 
 <SettingsHeader title={section.title} description={section.description} />
 
-<main
-	class="mx-auto grid w-full max-w-3xl grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4 px-5 pt-3 pb-tab-bar"
->
+<main class="mx-auto flex w-full max-w-3xl flex-col gap-5 px-5 pt-3 pb-tab-bar">
+	<ConnectedIntegrationsCard
+		instances={overview.instances}
+		duplicateProviders={overview.duplicateProviders}
+		{loading}
+		{online}
+		{error}
+		onSyncNow={handleSyncNow}
+		onDisconnect={handleDisconnect}
+		onDismiss={handleDismiss}
+	/>
+
+	<SyncActivityCard
+		activity={overview.activity}
+		{filter}
+		{loading}
+		{refreshing}
+		{online}
+		onFilterChange={handleFilterChange}
+		onRefresh={() => void loadOverview(filter, true)}
+	/>
+
 	<StremioIntegrationCard email={data.user.email} bridgeUrl={data.stremioBridgeUrl} />
 </main>

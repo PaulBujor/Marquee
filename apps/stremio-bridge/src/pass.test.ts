@@ -823,6 +823,41 @@ describe('the per-pass caps', () => {
 		expect(result.snapshot?.[MOVIE]).toBeUndefined();
 		expect(result.counts.conflicted).toBe(1);
 		expect(result.truncated).toBe(true);
+		expect(result.conflicts).toEqual([{ id: MOVIE, reason: 'upstream_unavailable' }]);
+		expect(result.activity).toEqual([
+			expect.objectContaining({
+				direction: 'out',
+				action: 'conflict',
+				externalId: MOVIE,
+				detail: 'upstream_unavailable'
+			})
+		]);
+	});
+
+	it('populates outbound activity for creates and puts while excluding dry runs', async () => {
+		const live = await run({
+			entries: [movieEntry()],
+			movies: [MOVIE],
+			names: { [MOVIE]: 'The Matrix' }
+		}).pass;
+
+		expect(live.conflicts).toEqual([]);
+		expect(live.activity).toEqual([
+			expect.objectContaining({
+				direction: 'out',
+				action: 'created',
+				externalId: MOVIE,
+				title: 'The Matrix'
+			})
+		]);
+
+		const dry = await run({
+			entries: [movieEntry()],
+			movies: [MOVIE],
+			names: { [MOVIE]: 'The Matrix' },
+			dryRun: true
+		}).pass;
+		expect(dry.activity).toEqual([]);
 	});
 });
 

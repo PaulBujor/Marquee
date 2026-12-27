@@ -51,6 +51,10 @@ function upstreams(
 		onCall?: (call: number) => Promise<void> | void;
 		/** Marquee's watermark. A test moves `value` to prove a probe turns into a pass. */
 		sequence?: { value: number };
+		/** Pending manual sync request timestamp returned by `/api/v1/sync-state`. */
+		syncRequestedAt?: { value: number | null };
+		/** Optional custom handler for `/api/v1/integrations/report`. */
+		onReport?: (body: unknown) => Response;
 	} = {}
 ) {
 	const account = stremioAccountApi({
@@ -68,8 +72,10 @@ function upstreams(
 	});
 	const catalogue = cinemetaApi({ series: { [SERIES]: KEYS }, movies: options.movies });
 	const sequence = options.sequence ?? { value: 0 };
+	const syncRequestedAt = options.syncRequestedAt ?? { value: null };
 	/** What was asked of Marquee, so "the probe happened but no pass did" is asserted, not assumed. */
 	const asked: { path: string; method: string }[] = [];
+	const reports: unknown[] = [];
 	let calls = 0;
 
 	const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -83,7 +89,13 @@ function upstreams(
 		const method = init?.method ?? 'GET';
 		if (url.pathname === '/api/v1/sync-state') {
 			asked.push({ path: url.pathname, method });
-			return Response.json({ sequence: sequence.value });
+			return Response.json({ sequence: sequence.value, syncRequestedAt: syncRequestedAt.value });
+		}
+		if (url.pathname === '/api/v1/integrations/report' && method === 'POST') {
+			const body: unknown = init?.body ? JSON.parse(String(init.body)) : null;
+			reports.push(body);
+			if (options.onReport) return options.onReport(body);
+			return Response.json({ ok: true, id: 'inst-1' });
 		}
 		if (url.pathname !== '/api/v1/library') return new Response('Not found', { status: 404 });
 
@@ -100,7 +112,9 @@ function upstreams(
 		account,
 		catalogue,
 		sequence,
+		syncRequestedAt,
 		asked,
+		reports,
 		/** Every `datastoreGet` read of the library Stremio holds (probes only call `datastoreMeta`). */
 		datastoreReads: () => account.requests.filter((one) => /datastoreGet$/.test(one.url)),
 		datastoreMetas: () => account.requests.filter((one) => /datastoreMeta$/.test(one.url))
@@ -997,5 +1011,104 @@ describe('inbound queue serialization', () => {
 		});
 		expect(staleOutcome).toBe('ack');
 		expect(upstream.asked.filter((c) => c.method === 'POST')).toHaveLength(postCountBefore);
+	});
+});
+
+describe('integration reporting and sync-now', () => {
+	it('reports runs with a truncated non-secret instanceId and never sends the full handle', async () => {
+		const upstream = upstreams();
+		const { room: handle } = room({ marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await handle.alarm();
+
+		expect(upstream.reports).toHaveLength(1);
+		expect(upstream.reports[0]).toMatchObject({
+			provider: 'stremio',
+			instanceId: HANDLE.slice(0, 12),
+			status: 'ok'
+		});
+		expect(JSON.stringify(upstream.reports[0])).not.toContain(HANDLE);
+	});
+
+	it('does not send reports during a dry run', async () => {
+		const upstream = upstreams();
+		const { room: handle } = room({ dryRun: '1', marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await handle.alarm();
+
+		expect(upstream.reports).toHaveLength(0);
+	});
+
+	it('does not fail the alarm or increment failures when reporting throws', async () => {
+		const upstream = upstreams({
+			onReport: () => new Response('down', { status: 500 })
+		});
+		const { room: handle } = room({ marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await handle.alarm();
+
+		expect(await statusOf(handle)).toMatchObject({
+			consecutiveFailures: 0,
+			lastError: null
+		});
+	});
+
+	it('triggers a pass when syncRequestedAt advances and records it so the next probe skips', async () => {
+		const upstream = upstreams();
+		const { room: handle, values } = room({ marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await handle.alarm();
+		upstream.asked.length = 0;
+		upstream.syncRequestedAt.value = 1700000000000;
+
+		await handle.alarm();
+		expect(upstream.asked.some((c) => c.path === '/api/v1/library')).toBe(true);
+		expect(values.get('last-sync-request')).toBe(1700000000000);
+
+		upstream.asked.length = 0;
+		await handle.alarm();
+		expect(upstream.asked).toEqual([{ path: '/api/v1/sync-state', method: 'GET' }]);
+	});
+
+	it('reports on throttled idle probe refreshes and errors', async () => {
+		vi.useFakeTimers();
+		try {
+			const start = new Date('2026-01-01T00:00:00.000Z').getTime();
+			vi.setSystemTime(start);
+			const upstream = upstreams();
+			const { room: handle } = room({ marquee: upstream.marquee });
+			vi.stubGlobal('fetch', upstream.fetch);
+
+			await handle.alarm();
+			upstream.reports.length = 0;
+
+			// Inside 10-minute throttle window: no report on idle probe.
+			vi.setSystemTime(start + 2 * 60 * 1000);
+			await handle.alarm();
+			expect(upstream.reports).toHaveLength(0);
+
+			// Past 10-minute throttle window: status refreshed and reported.
+			vi.setSystemTime(start + 11 * 60 * 1000);
+			await handle.alarm();
+			expect(upstream.reports).toHaveLength(1);
+			expect(upstream.reports[0]).toMatchObject({ status: 'ok' });
+
+			// Error path reports status: 'error'.
+			upstream.reports.length = 0;
+			vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+				const url = new URL(input instanceof Request ? input.url : String(input));
+				if (url.pathname.endsWith('/datastoreMeta')) return new Response('boom', { status: 500 });
+				return upstream.fetch(input, init);
+			});
+			await handle.alarm();
+			expect(upstream.reports).toHaveLength(1);
+			expect(upstream.reports[0]).toMatchObject({ status: 'error' });
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

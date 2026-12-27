@@ -80,22 +80,88 @@ export interface MarqueeClient {
 	token: string;
 }
 
+export interface SyncProbeInstance {
+	provider: string;
+	instanceId: string;
+}
+
+export interface SyncProbeResult {
+	sequence: number;
+	syncRequestedAt: number | null;
+}
+
+export type IntegrationStatus = 'ok' | 'error' | 'auth_failed';
+
+export type IntegrationAction =
+	'added' | 'watched' | 'unwatched' | 'removed' | 'created' | 'updated' | 'conflict';
+
+export interface IntegrationActivityItem {
+	direction: 'in' | 'out';
+	action: IntegrationAction;
+	externalId?: string | null;
+	title?: string | null;
+	detail?: string | null;
+	occurredAt?: string | number | null;
+}
+
+export interface IntegrationReport {
+	provider: string;
+	instanceId: string;
+	status: IntegrationStatus;
+	lastProbeAt?: string | null;
+	lastRunAt?: string | null;
+	lastAppliedAt?: string | null;
+	lastCounts?: { applied: number; created: number; conflicted: number; skipped: number } | null;
+	lastError?: string | null;
+	conflicts?: { id: string; reason: string }[];
+	activity?: IntegrationActivityItem[];
+}
+
+/**
+ * The caller's event watermark and optional pending manual-sync timestamp: what makes "nothing to
+ * reconcile" answerable for the price of one primary-key read.
+ */
+export async function readSyncProbe(
+	client: MarqueeClient,
+	instance?: SyncProbeInstance
+): Promise<SyncProbeResult> {
+	const url = new URL(`${MARQUEE_INTERNAL}/api/v1/sync-state`);
+	if (instance) {
+		url.searchParams.set('provider', instance.provider);
+		url.searchParams.set('instanceId', instance.instanceId);
+	}
+
+	const answer = await request(client, { url, method: 'GET' });
+	const body = answer.body as { sequence?: unknown; syncRequestedAt?: unknown } | null;
+	if (typeof body?.sequence !== 'number')
+		throw new MarqueeError(answer.status, 'Marquee answered without a sequence');
+
+	return {
+		sequence: body.sequence,
+		syncRequestedAt: typeof body.syncRequestedAt === 'number' ? body.syncRequestedAt : null
+	};
+}
+
 /**
  * The caller's event watermark: what makes "nothing to reconcile" answerable for the price of one
  * primary-key read. It moves only when the user's own events are applied, so an unchanged value is
  * a settled handle rather than a stale one.
  */
 export async function readSyncState(client: MarqueeClient): Promise<number> {
-	const answer = await request(client, {
-		url: new URL(`${MARQUEE_INTERNAL}/api/v1/sync-state`),
-		method: 'GET'
+	return (await readSyncProbe(client)).sequence;
+}
+
+/** Reports this instance's health, counts, conflicts, and outbound activity to Marquee. */
+export async function reportIntegration(
+	client: MarqueeClient,
+	report: IntegrationReport
+): Promise<void> {
+	await request(client, {
+		url: new URL(`${MARQUEE_INTERNAL}/api/v1/integrations/report`),
+		method: 'POST',
+		headers: { 'content-type': 'application/json' },
+		body: JSON.stringify(report)
 	});
-
-	const sequence = (answer.body as { sequence?: unknown } | null)?.sequence;
-	if (typeof sequence !== 'number')
-		throw new MarqueeError(answer.status, 'Marquee answered without a sequence');
-
-	return sequence;
 }
 
 /**
