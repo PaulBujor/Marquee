@@ -38,16 +38,6 @@ export function decode(field: string, keys: string[]): string[] | null {
 	const header = headerOf(field);
 	if (!header) return null;
 
-	// A field over a longer universe than we have would drop bits we cannot see; an unknown last video
-	// means our ordering is not the one it was written against.
-	if (header.length > keys.length) return null;
-
-	const lastIndex = keys.indexOf(header.lastId);
-	// The video sits further along our ordering than its own length allows — videos were prepended, so
-	// every bit would land on the wrong one. The library this replaces answered a blank set here, which
-	// read as "nothing watched" and got written back over the user's history.
-	if (lastIndex < 0 || lastIndex > header.length - 1) return null;
-
 	const expectedBytes = Math.ceil(header.length / 8);
 	const maxInflated = expectedBytes + 64;
 	let bytes: Uint8Array;
@@ -70,11 +60,29 @@ export function decode(field: string, keys: string[]): string[] | null {
 
 	if (bytes.length < expectedBytes) return null;
 
-	// The field covered videos before the ones we still hold, so its bits start further along.
+	// A valid zero-filled buffer records no watched episodes at all, so it is lossless regardless
+	// of anchor (e.g. `"undefined:1:..."` written for an upcoming show before episodes existed).
+	if (bytes.every((byte) => byte === 0)) return [];
+
+	// A non-zero field over a longer universe than we have would drop bits we cannot see; an unknown
+	// anchor video means our ordering is not the one it was written against.
+	if (header.length > keys.length) return null;
+	const lastIndex = keys.indexOf(header.lastId);
+	if (lastIndex < 0) return null;
+
+	// Shift in both directions to match stremio-core's `WatchedBitField::construct_with_videos`:
+	// positive offsets when videos were trimmed off the front, negative offsets when videos (such
+	// as Season 0 specials) were prepended.
 	const offset = header.length - 1 - lastIndex;
+	const start = Math.max(0, offset);
 	const watched: string[] = [];
-	for (let index = offset; index < header.length; index += 1) {
-		if (((bytes[index >> 3] ?? 0) & (1 << (index & 7))) !== 0) watched.push(keys[index - offset]);
+	for (let oldIndex = start; oldIndex < header.length; oldIndex += 1) {
+		if (((bytes[oldIndex >> 3] ?? 0) & (1 << (oldIndex & 7))) !== 0) {
+			const newIndex = oldIndex - offset;
+			if (newIndex >= 0 && newIndex < keys.length) {
+				watched.push(keys[newIndex] as string);
+			}
+		}
 	}
 
 	return watched;

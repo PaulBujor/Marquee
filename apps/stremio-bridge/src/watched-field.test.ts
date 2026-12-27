@@ -77,24 +77,30 @@ describe('byte-crossing both ways with the reference implementation', () => {
 });
 
 describe('the orderings a field cannot be read against', () => {
-	it('refuses a field whose ordering gained a video at the front', () => {
+	it('shifts the bits right when the ordering gained videos at the front (matching stremio-core)', () => {
 		const keys = universe(8);
-		const prepended = ['tt0133093:1:0', ...keys];
+		const prepended = ['tt0133093:0:1', 'tt0133093:0:2', ...keys];
 		const field = libraryWrite(keys, [keys[0], keys[2]]);
 
-		// Every bit would land on the wrong video, so this is unknown rather than empty. The reference
-		// answers a blank set here, which reads as "nothing watched" and gets written back over history.
-		expect(decode(field, prepended)).toBeNull();
+		// Rust stremio-core shifts in both directions using the signed anchor offset; the legacy JS
+		// `stremio-watched-bitfield` package returns [] here instead.
+		expect(decode(field, prepended)).toEqual([keys[0], keys[2]]);
 		expect(libraryRead(field, prepended)).toEqual([]);
 	});
 
-	it('refuses a field written over a longer universe than the caller has', () => {
+	it('decodes valid all-zero bitfields as unwatched regardless of anchor or header length', () => {
+		const zeroByte = btoa(String.fromCharCode(...pako.deflate(new Uint8Array([0]))));
+		expect(decode(`undefined:1:${zeroByte}`, universe(4))).toEqual([]);
+		expect(decode(`tt0133093:9:9:8:${zeroByte}`, universe(4))).toEqual([]);
+	});
+
+	it('refuses a non-zero field written over a longer universe than the caller has', () => {
 		const field = libraryWrite(universe(16), [universe(16)[0]]);
 
 		expect(decode(field, universe(8))).toBeNull();
 	});
 
-	it('refuses a field whose last video is not in the ordering', () => {
+	it('refuses a non-zero field whose last video is not in the ordering', () => {
 		const field = libraryWrite(universe(4), [universe(4)[0]]);
 
 		expect(

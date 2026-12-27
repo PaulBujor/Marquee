@@ -297,7 +297,7 @@ export async function reportIntegrationRun(
 				lastAppliedAt: instanceValues.lastAppliedAt,
 				lastCounts: instanceValues.lastCounts,
 				lastError: instanceValues.lastError,
-				conflicts: instanceValues.conflicts,
+				...(report.conflicts !== undefined ? { conflicts: report.conflicts } : {}),
 				updatedAt: instanceValues.updatedAt
 			}
 		})

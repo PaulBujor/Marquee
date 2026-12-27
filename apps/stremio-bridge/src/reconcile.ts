@@ -76,6 +76,11 @@ export interface ReconcileInput {
 	 * unaskable titles never consume create slots or trigger truncated spin loops.
 	 */
 	freshMissIds?: ReadonlySet<string>;
+	/**
+	 * Series whose catalogue ordering was deferred to a later pass by the lookup ceiling: skipped
+	 * silently instead of being reported as `no-video-keys` conflicts during warm-up.
+	 */
+	deferredOrderingIds?: ReadonlySet<string>;
 	/** Timestamp stamped on `_mtime` for outgoing puts, kept pure for tests. */
 	nowIso?: string;
 	/**
@@ -153,6 +158,7 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 	const titles = new Map(input.entries.map((entry) => [entry.id, entry]));
 	const items = new Map(input.items.map((item) => [item._id, item]));
 	const freshMissIds = input.freshMissIds ?? new Set<string>();
+	const deferredOrderingIds = input.deferredOrderingIds ?? new Set<string>();
 	const nowIso = input.nowIso ?? new Date().toISOString();
 	const plan: ReconcilePlan = {
 		puts: [],
@@ -243,6 +249,7 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 			watched = isMovieWatchedInStremio(item.state) ? [item._id] : [];
 			legacyMovieUpgrade = watched.length === 0 && hasLegacyMovieBit(item._id, item.state);
 		} else {
+			if (deferredOrderingIds.has(item._id)) continue;
 			const videoKeys = input.videoKeys[item._id];
 			// Never a guess: without the ordering the bitfield was written against, a decode would answer
 			// with the wrong set, and writing that back would drop watched bits Stremio holds.
@@ -429,16 +436,18 @@ function readWatched(serialized: string | undefined, keys: string[]): WatchedRea
 	const header = headerOf(serialized);
 	if (!header) return unreadable;
 
-	// A field over a longer catalogue than we have is the one thing a fresh look-up fixes: ours was
-	// read before the show gained episodes.
-	if (header.length > keys.length) return { unreadable: 'stale-ordering' };
-
-	// The video the field ends at names where its universe stopped; if ours does not hold it, our
-	// ordering is the one that moved on, so it is refetched rather than guessed at.
-	if (keys.indexOf(header.lastId) < 0) return { unreadable: 'stale-ordering' };
-
+	// Decode first so valid all-zero bitfields (including `"undefined:1:..."` from empty-catalog
+	// upcoming shows) resolve as unwatched instead of triggering stale-ordering refetches.
 	const watched = decode(serialized, keys);
-	return watched ? { watched } : unreadable;
+	if (watched) return { watched };
+
+	// A non-zero field over a longer catalogue or missing anchor is the one thing a fresh look-up
+	// can heal; everything else is the field's own problem.
+	if (header.length > keys.length || keys.indexOf(header.lastId) < 0) {
+		return { unreadable: 'stale-ordering' };
+	}
+
+	return unreadable;
 }
 
 /** Whether Stremio records a movie as watched (`timesWatched > 0` or `flaggedWatched > 0`). */

@@ -478,26 +478,46 @@ describe('what it refuses to decide', () => {
 		}
 	});
 
-	// The library's `constructAndResize` computes `offset = (length - 1) - indexOf(lastVideoId)` and
-	// answers a **blank field** when that is negative — a video prepended to the front of the
-	// catalogue — instead of raising. Read as-is that is a well-formed "nothing watched", which the
-	// next pass would then write back over the user's history.
-	it('refuses a field whose ordering gained a video at the front', () => {
+	it('skips a series deferred by the lookup cap without reporting a conflict', () => {
+		const result = planReconcile({
+			items: [seriesItem({ watched: [KEYS[0]] })],
+			entries: [],
+			snapshot: {},
+			videoKeys: {},
+			deferredOrderingIds: new Set([SERIES])
+		});
+
+		expect(result.conflicts).toEqual([]);
+		expect(result.puts).toEqual([]);
+		expect(result.commands).toEqual([]);
+		expect(result.snapshot).toEqual({});
+	});
+
+	it('decodes all-zero undefined-anchor bitfields as unwatched without staleOrderings', () => {
+		const base = seriesItem();
+		const emptyAnchor = 'undefined:1:eJxjAAAAAQAB';
+
+		const result = plan({ items: [{ ...base, state: { ...base.state, watched: emptyAnchor } }] });
+
+		expect(result.conflicts).toEqual([]);
+		expect(result.staleOrderings).toEqual([]);
+		expect(result.snapshot[SERIES]).toEqual({ removed: false, watched: [] });
+	});
+
+	it('aligns watched bits when the catalogue gained Season 0 videos at the front', () => {
 		const before = seriesItem({ watched: [KEYS[0], KEYS[2]] });
 		const prepended = [`${SERIES}:0:1`, ...KEYS];
 
 		const result = planReconcile({
 			items: [before],
-			entries: [title({ watched: [] })],
+			entries: [title({ watched: [KEYS[0], KEYS[2]] })],
 			snapshot: {},
 			videoKeys: { [SERIES]: prepended }
 		});
 
-		// Not an empty watched set, and no agreement recorded from one.
-		expect(result.conflicts).toEqual([{ id: SERIES, reason: 'unreadable-watched' }]);
-		expect(result.puts).toEqual([]);
-		expect(result.commands).toEqual([]);
-		expect(result.snapshot).toEqual({});
+		expect(result.conflicts).toEqual([]);
+		expect(result.staleOrderings).toEqual([]);
+		expect(result.snapshot[SERIES]).toEqual({ removed: false, watched: [KEYS[0], KEYS[2]] });
 	});
 
 	it('conflicts rather than throwing on an item with no state to read', () => {
@@ -515,9 +535,9 @@ describe('what it refuses to decide', () => {
 
 	// The stored field names its own universe size, so a shorter catalogue would drop bits while
 	// still reporting a set — that is a conflict, not a resize.
-	it('skips a field written over a longer universe than the caller has', () => {
+	it('skips a non-zero field written over a longer universe than the caller has', () => {
 		const base = seriesItem();
-		const longer = `${SERIES}:1:2:3:AA==`;
+		const longer = watchedBitfield(KEYS).encode([KEYS[0]]);
 
 		const result = planReconcile({
 			items: [{ ...base, state: { ...base.state, watched: longer } }],
@@ -533,11 +553,10 @@ describe('what it refuses to decide', () => {
 
 	// A field that fits no ordering of its own universe is Stremio's to rewrite; asking Cinemeta
 	// again answers exactly the same, and only spends the pass's subrequests.
-	it('does not ask for a new ordering when the stored field itself is what cannot be read', () => {
-		const result = plan({
-			items: [seriesItem({ watched: [KEYS[2]] })],
-			videoKeys: { [SERIES]: [`${SERIES}:0:1`, ...KEYS] }
-		});
+	it('does not ask for a new ordering when the stored field itself is corrupt', () => {
+		const base = seriesItem();
+		const corrupt = `${KEYS[0]}:3:not-valid-base64!`;
+		const result = plan({ items: [{ ...base, state: { ...base.state, watched: corrupt } }] });
 
 		expect(result.conflicts).toEqual([{ id: SERIES, reason: 'unreadable-watched' }]);
 		expect(result.staleOrderings).toEqual([]);

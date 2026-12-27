@@ -768,9 +768,9 @@ describe('the per-pass caps', () => {
 		expect(secondResult.counts.conflicted).toBe(1);
 	});
 
-	// Beyond the cap a title conflicts and is written to neither side. The orderings fetched are
-	// kept, so the next pass takes the next batch instead of starting the same list again.
-	it('stops at the cap, and picks up where it stopped on the next pass', async () => {
+	// Beyond the cap, deferred titles wait silently for the next warm-up pass instead of spamming
+	// `no-video-keys` conflicts. The orderings fetched are kept, so the next pass picks up where it stopped.
+	it('stops at the cap, and picks up where it stopped on the next pass without conflict spam', async () => {
 		const series = Array.from({ length: CATALOGUE_LOOKUPS_MAX + 2 }, (_, index) => {
 			const id = `tt${10_000_000 + index}`;
 			return { id, keys: [`${id}:1:1`] };
@@ -782,7 +782,9 @@ describe('the per-pass caps', () => {
 		const firstResult = await first.pass;
 
 		expect(first.catalogue.requests).toHaveLength(CATALOGUE_LOOKUPS_MAX);
-		expect(firstResult.counts.conflicted).toBe(2);
+		expect(firstResult.counts.conflicted).toBe(0);
+		expect(firstResult.conflicts).toEqual([]);
+		expect(firstResult.activity.filter((a) => a.detail === 'no-video-keys')).toEqual([]);
 		expect(firstResult.truncated).toBe(true);
 
 		const second = run({ items, series: catalogue, known: Object.fromEntries(first.orderings) });
@@ -949,7 +951,10 @@ describe('a dry run', () => {
 			const id = `tt${30_000_000 + index}`;
 			return seriesItem(id, [], [`${id}:1:1`]);
 		});
-		const { pass } = run({ items, series: {}, dryRun: true });
+		// Known-empty orderings (already looked up, not deferred by the per-pass lookup cap) all
+		// genuinely conflict in a single pass.
+		const known = Object.fromEntries(items.map((item) => [item._id, [] as string[]]));
+		const { pass } = run({ items, series: {}, known, dryRun: true });
 
 		const result = await pass;
 
