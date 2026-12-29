@@ -16,7 +16,7 @@ const PUT_ITEMS_MAX = 50;
 /** The collection everything here reads and writes: the user's library. */
 export const LIBRARY = 'libraryItem';
 
-export type LibraryItemType = 'movie' | 'series' | 'channel' | 'tv';
+export type LibraryItemType = 'movie' | 'series' | 'channel' | 'tv' | (string & {});
 
 export interface LibraryItemState {
 	lastWatched?: string;
@@ -88,6 +88,22 @@ export class StremioError extends Error {
 	}
 }
 
+/** Coerces a Stremio `mtime` value (epoch ms, numeric string, or ISO date string) to a finite number. */
+export function normalizeMtime(value: unknown): number {
+	if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+	if (typeof value === 'string') {
+		const trimmed = value.trim();
+		if (trimmed === '') return 0;
+		if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+			const num = Number(trimmed);
+			return Number.isFinite(num) ? num : 0;
+		}
+		const parsed = Date.parse(trimmed);
+		return Number.isFinite(parsed) ? parsed : 0;
+	}
+	return 0;
+}
+
 /**
  * The collection's change index, one entry per stored item.
  *
@@ -100,7 +116,10 @@ export async function datastoreMeta(client: StremioClient): Promise<MetaEntry[]>
 
 	// A 200 whose `result` is not an array is an upstream we do not understand, not an empty index.
 	if (!Array.isArray(result)) throw new StremioError(-1, 'Stremio answered without an index');
-	return result as MetaEntry[];
+	return result.flatMap((entry): MetaEntry[] => {
+		if (!Array.isArray(entry) || typeof entry[0] !== 'string') return [];
+		return [[entry[0], normalizeMtime(entry[1])]];
+	});
 }
 
 /**

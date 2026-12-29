@@ -103,6 +103,29 @@ describe('datastoreMeta', () => {
 			{ authKey: AUTH_KEY, collection: 'libraryItem' }
 		]);
 	});
+
+	it('normalizes string, ISO date, and null mtime entries to finite numbers', async () => {
+		const iso = '2024-05-06T07:08:09.000Z';
+		const fetchImpl = async () =>
+			Response.json({
+				result: [
+					['tt1', '123456'],
+					['tt2', iso],
+					['tt3', null],
+					['tt4', 'not-a-date'],
+					['tt5', ''],
+					[123, 999]
+				]
+			});
+
+		expect(await datastoreMeta(client(fetchImpl as typeof fetch))).toEqual([
+			['tt1', 123456],
+			['tt2', Date.parse(iso)],
+			['tt3', 0],
+			['tt4', 0],
+			['tt5', 0]
+		]);
+	});
 });
 
 describe('a failed call', () => {

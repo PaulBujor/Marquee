@@ -138,7 +138,6 @@ function toRows(
 	seasonDetails: SeasonDetail[]
 ) {
 	const scalars = {
-		id,
 		provider,
 		externalId,
 		type: detail.type,
@@ -376,7 +375,14 @@ export async function refreshMedia(
 	if (!existing) {
 		const inserted = await db
 			.insert(media)
-			.values({ ...scalars, source: 'linked', version: 1, refreshedAt: 0, imdbCheckedAt: null })
+			.values({
+				id,
+				...scalars,
+				source: 'linked',
+				version: 1,
+				refreshedAt: 0,
+				imdbCheckedAt: null
+			})
 			.onConflictDoNothing()
 			.returning({ id: media.id });
 		if (inserted.length > 0) {

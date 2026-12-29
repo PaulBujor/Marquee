@@ -1,5 +1,5 @@
 /** A user's library as a paged snapshot. Every query is scoped to the one `userId` the caller passes in. */
-import { and, desc, eq, inArray, lt, or } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { chunkIds } from '#lib/server/db/chunk.js';
 import type { createDb } from '#lib/server/db/index.js';
 import { episodeWatches, media, mediaExternalIds, tracking } from '#lib/server/db/schema.js';
@@ -214,11 +214,10 @@ export async function readLibraryPage(
 		LIBRARY_PAGE_MAX
 	);
 	const cursor = options.cursor ? decodeCursor(options.cursor) : null;
+	// Row-value comparison lets SQLite seek directly on `(user_id, added_at, id)` instead of scanning
+	// from row 0 for every page. `added_at` is stored in Unix seconds, matching Drizzle's timestamp mode.
 	const after = cursor
-		? or(
-				lt(tracking.addedAt, new Date(cursor.addedAt)),
-				and(eq(tracking.addedAt, new Date(cursor.addedAt)), lt(tracking.id, cursor.id))
-			)
+		? sql`(${tracking.addedAt}, ${tracking.id}) < (${Math.floor(cursor.addedAt / 1000)}, ${cursor.id})`
 		: undefined;
 
 	// Media is joined rather than looked up per row, and the `+ 1` row only proves another page exists.
