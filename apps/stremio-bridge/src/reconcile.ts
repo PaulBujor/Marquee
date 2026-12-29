@@ -48,7 +48,7 @@ export type Snapshot = Record<string, SnapshotItem>;
  */
 export interface StremioItem {
 	_id: string;
-	type: 'movie' | 'series' | 'channel' | 'tv';
+	type: 'movie' | 'series' | 'channel' | 'tv' | (string & {});
 	temp: boolean;
 	removed: boolean;
 	_mtime?: string;

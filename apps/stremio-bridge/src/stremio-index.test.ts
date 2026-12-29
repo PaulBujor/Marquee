@@ -62,11 +62,23 @@ describe('the stored map', () => {
 			{ version: STREMIO_INDEX_VERSION, items: { [MOVIE]: { mtime: MTIME } } }
 		],
 		[
-			'an entry with an unknown type',
-			{ version: STREMIO_INDEX_VERSION, items: { [MOVIE]: entry({ type: 'anime' as never }) } }
+			'an entry with a non-string type',
+			{ version: STREMIO_INDEX_VERSION, items: { [MOVIE]: entry({ type: 123 as never }) } }
+		],
+		[
+			'an entry with an empty type',
+			{ version: STREMIO_INDEX_VERSION, items: { [MOVIE]: entry({ type: '' }) } }
 		]
 	])('refuses %s', (_case, stored) => {
 		expect(readIndexRecord(stored)).toBeNull();
+	});
+
+	it('accepts non-core Stremio string item types so they round-trip through the index', () => {
+		const items: StremioIndex = {
+			tt1: entry({ type: 'other' }),
+			tt2: entry({ type: 'anime' })
+		};
+		expect(readIndexRecord({ version: STREMIO_INDEX_VERSION, items })).toEqual(items);
 	});
 });
 
@@ -179,6 +191,16 @@ describe('stremioMetaChanged', () => {
 		expect(stremioMetaChanged(previous, [])).toBe(true);
 		expect(stremioMetaChanged(previous, [[OTHER, MTIME]])).toBe(true);
 	});
+
+	it('deduplicates repeated ids in meta before comparing against the stored map', () => {
+		const previous = { [MOVIE]: entry() };
+		expect(
+			stremioMetaChanged(previous, [
+				[MOVIE, MTIME],
+				[MOVIE, MTIME]
+			])
+		).toBe(false);
+	});
 });
 
 describe('the side a pass records', () => {
@@ -232,5 +254,32 @@ describe('the side a pass records', () => {
 		const full = item(MOVIE);
 
 		expect(stremioSide(null, [[MOVIE, MTIME]], [full]).items).toEqual([full]);
+	});
+
+	it('coerces non-core types, missing booleans, and non-numeric mtimes into valid index entries', () => {
+		const rawOther = {
+			_id: 'tt-other',
+			name: 'Other item',
+			type: 'other',
+			state: { watched: null as unknown as string, video_id: undefined as unknown as string }
+		} as unknown as LibraryItem;
+		const { index } = stremioSide(
+			null,
+			[['tt-other', 'not-a-number' as unknown as number]],
+			[rawOther]
+		);
+
+		expect(readIndexRecord({ version: STREMIO_INDEX_VERSION, items: index })).toEqual({
+			'tt-other': {
+				mtime: 0,
+				type: 'other',
+				removed: false,
+				temp: false,
+				watched: '',
+				video_id: '',
+				timesWatched: 0,
+				flaggedWatched: 0
+			}
+		});
 	});
 });

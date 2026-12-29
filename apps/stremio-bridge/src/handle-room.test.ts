@@ -1180,4 +1180,72 @@ describe('integration reporting and sync-now', () => {
 			]
 		});
 	});
+
+	it('settles on a cheap probe when Stremio returns non-core item types or missing booleans', async () => {
+		const otherItem = {
+			_id: 'tt-other-item',
+			name: 'Custom Addon Item',
+			type: 'other',
+			_mtime: '2024-01-01T00:00:00.000Z',
+			state: { video_id: 'tt-other-item', watched: '' }
+		} as unknown as LibraryItem;
+		const upstream = upstreams({
+			items: [libraryItem({ _id: 'tt0133093', name: 'The Matrix', type: 'movie' }), otherItem]
+		});
+		const { room: handle } = room({ marquee: upstream.marquee });
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await handle.alarm();
+		expect(upstream.datastoreReads()).toHaveLength(1);
+		expect(
+			upstream.asked.filter(({ path, method }) => path === '/api/v1/library' && method === 'GET')
+		).toHaveLength(1);
+
+		upstream.asked.length = 0;
+		await handle.alarm();
+
+		expect(upstream.datastoreMetas()).toHaveLength(2);
+		expect(upstream.datastoreReads()).toHaveLength(1);
+		expect(
+			upstream.asked.filter(({ path, method }) => path === '/api/v1/library' && method === 'GET')
+		).toHaveLength(0);
+	});
+
+	it('settles on a cheap probe when datastoreMeta contains a ghost id omitted by datastoreGet', async () => {
+		const upstream = upstreams({
+			items: [libraryItem({ _id: 'tt0133093', name: 'The Matrix', type: 'movie' })]
+		});
+		const { room: handle } = room({ marquee: upstream.marquee });
+		let ghostMtime = Date.parse('2024-01-01T00:00:00.000Z');
+		vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = new URL(input instanceof Request ? input.url : String(input));
+			if (url.pathname.endsWith('/datastoreMeta')) {
+				const res = await upstream.fetch(input, init);
+				const json = (await res.json()) as { result: [string, number][] };
+				return Response.json({ result: [...json.result, ['tt-ghost', ghostMtime]] });
+			}
+			return upstream.fetch(input, init);
+		});
+
+		await handle.alarm();
+		expect(upstream.datastoreReads()).toHaveLength(1);
+		expect(
+			upstream.asked.filter(({ path, method }) => path === '/api/v1/library' && method === 'GET')
+		).toHaveLength(1);
+
+		// Unchanged datastoreMeta (including ghost id) must settle as a probe instead of looping.
+		upstream.asked.length = 0;
+		await handle.alarm();
+		expect(upstream.datastoreReads()).toHaveLength(1);
+		expect(
+			upstream.asked.filter(({ path, method }) => path === '/api/v1/library' && method === 'GET')
+		).toHaveLength(0);
+
+		// A real change to datastoreMeta still triggers a pass.
+		ghostMtime += 1000;
+		await handle.alarm();
+		expect(
+			upstream.asked.filter(({ path, method }) => path === '/api/v1/library' && method === 'GET')
+		).toHaveLength(1);
+	});
 });

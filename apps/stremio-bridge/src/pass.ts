@@ -244,14 +244,8 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 	// re-reading only what moved since. It cannot make a later pass skip a write the way a recorded
 	// agreement would, because a title Marquee has moved is still read by id.
 	const indexChangedBeforePut = !indexesEqual(previous, side.index);
-	if (
-		indexChangedBeforePut &&
-		(input.dryRun || (plan.puts.length === 0 && creates.created.length === 0))
-	) {
-		await input.stremioIndex.write(side.index);
-	}
-
 	if (input.dryRun) {
+		if (indexChangedBeforePut) await input.stremioIndex.write(side.index);
 		return dryRun(plan, creates, adapted.skipped, orderingsTruncated);
 	}
 
@@ -264,8 +258,9 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 	);
 
 	const writtenItems = [...keptPuts, ...keptCreates.map(({ item }) => item)];
-	if (indexChangedBeforePut && writtenItems.length > 0) {
-		// Persist pre-put index before writing in case `datastorePut` fails mid-batch.
+	if (indexChangedBeforePut) {
+		// Persist pre-put index before writing in case `datastorePut` fails mid-batch, and so a
+		// budget-truncated pass with zero writes still records what it read.
 		await input.stremioIndex.write(side.index);
 	}
 

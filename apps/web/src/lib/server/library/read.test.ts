@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { sql } from 'drizzle-orm';
 import { createTestDb } from '#lib/server/db/test-db.js';
 import { episodeWatches, media, mediaExternalIds, tracking, users } from '#lib/server/db/schema.js';
 import { episodeKey, trackingKey } from '#lib/sync/events.js';
@@ -301,6 +302,25 @@ describe('readLibraryPage', () => {
 
 		await expect(readLibraryPage(db, U1, { cursor: forged })).rejects.toBeInstanceOf(
 			InvalidLibraryCursorError
+		);
+	});
+
+	it('uses the composite index for row-value cursor pagination', async () => {
+		const db = createTestDb();
+		const plan = await db.all<{ detail: string }>(
+			sql`EXPLAIN QUERY PLAN
+				SELECT "tracking"."id", "tracking"."media_id", "media"."type", "media_external_ids"."external_id"
+				FROM "tracking"
+				INNER JOIN "media" ON "media"."id" = "tracking"."media_id"
+				LEFT JOIN "media_external_ids"
+					ON ("media_external_ids"."media_id" = "tracking"."media_id" AND "media_external_ids"."provider" = ${'imdb'})
+				WHERE ("tracking"."user_id" = ${U1} AND ("tracking"."added_at", "tracking"."id") < (${Math.floor(ADDED / 1000)}, ${'cursor-id'}))
+				ORDER BY "tracking"."added_at" DESC, "tracking"."id" DESC
+				LIMIT ${LIBRARY_PAGE_MAX + 1}`
+		);
+
+		expect(plan[0]?.detail).toContain(
+			'tracking_user_added_at_id_idx (user_id=? AND (added_at,id)<(?,?))'
 		);
 	});
 });

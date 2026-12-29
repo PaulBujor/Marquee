@@ -8,7 +8,7 @@
  * it costs the next one a re-read rather than a decision made on a map nobody verified.
  */
 import { type MarqueeTitle, type Snapshot, type StremioItem } from './reconcile';
-import type { LibraryItem, MetaEntry } from './stremio';
+import { type LibraryItem, type MetaEntry, normalizeMtime } from './stremio';
 
 /**
  * Bumped when an entry stops saying what the merge reads, so a map recorded before the change is
@@ -51,8 +51,6 @@ export interface StremioIndexRecord {
 	items: StremioIndex;
 }
 
-const TYPES: readonly StremioItem['type'][] = ['movie', 'series', 'channel', 'tv'];
-
 /**
  * The stored map, or `null` when it cannot be trusted — which a pass answers with the whole library.
  * Storage is the one thing here that a version cannot migrate on its own, and a delta computed
@@ -69,30 +67,68 @@ export function readIndexRecord(stored: unknown): StremioIndex | null {
 	return Object.values(items).every(isEntry) ? items : null;
 }
 
-function isEntry(value: unknown): value is StremioIndexEntry {
-	const entry = value as Partial<Record<keyof StremioIndexEntry, unknown>> | null;
-	if (typeof entry !== 'object' || entry === null) return false;
+/**
+ * Returns a short, PII-free reason describing why a stored index record failed validation, or
+ * `null` when the record is valid. Only field names and primitive type names are included.
+ */
+export function describeInvalidIndexRecord(stored: unknown): string | null {
+	const record = stored as Partial<StremioIndexRecord> | null;
+	if (typeof record !== 'object' || record === null) return `record:${typeof record}`;
+	if (record.version !== STREMIO_INDEX_VERSION) return `version:${String(record.version)}`;
 
-	return (
-		typeof entry.mtime === 'number' &&
-		Number.isFinite(entry.mtime) &&
-		typeof entry.removed === 'boolean' &&
-		typeof entry.temp === 'boolean' &&
-		typeof entry.watched === 'string' &&
-		typeof entry.video_id === 'string' &&
-		typeof entry.timesWatched === 'number' &&
-		Number.isFinite(entry.timesWatched) &&
-		typeof entry.flaggedWatched === 'number' &&
-		Number.isFinite(entry.flaggedWatched) &&
-		TYPES.includes(entry.type as StremioItem['type'])
-	);
+	const items = record.items;
+	if (typeof items !== 'object' || items === null) return `items:${typeof items}`;
+
+	for (const value of Object.values(items)) {
+		const reason = invalidEntryReason(value);
+		if (reason !== null) return reason;
+	}
+	return null;
+}
+
+function invalidEntryReason(value: unknown): string | null {
+	const entry = value as Partial<Record<keyof StremioIndexEntry, unknown>> | null;
+	if (typeof entry !== 'object' || entry === null) return `entry:${typeof entry}`;
+	if (typeof entry.mtime !== 'number' || !Number.isFinite(entry.mtime))
+		return `mtime:${typeof entry.mtime}`;
+	if (typeof entry.removed !== 'boolean') return `removed:${typeof entry.removed}`;
+	if (typeof entry.temp !== 'boolean') return `temp:${typeof entry.temp}`;
+	if (typeof entry.watched !== 'string') return `watched:${typeof entry.watched}`;
+	if (typeof entry.video_id !== 'string') return `video_id:${typeof entry.video_id}`;
+	if (typeof entry.timesWatched !== 'number' || !Number.isFinite(entry.timesWatched))
+		return `timesWatched:${typeof entry.timesWatched}`;
+	if (typeof entry.flaggedWatched !== 'number' || !Number.isFinite(entry.flaggedWatched))
+		return `flaggedWatched:${typeof entry.flaggedWatched}`;
+	if (typeof entry.type !== 'string' || entry.type.length === 0) return `type:${typeof entry.type}`;
+	return null;
+}
+
+function isEntry(value: unknown): value is StremioIndexEntry {
+	return invalidEntryReason(value) === null;
+}
+
+function dedupeMeta(meta: readonly MetaEntry[]): Map<string, number> {
+	const map = new Map<string, number>();
+	for (const [id, mtime] of meta) {
+		map.set(id, normalizeMtime(mtime));
+	}
+	return map;
+}
+
+/** Deterministic, deduplicated serialization of a `datastoreMeta` index for digest comparison. */
+export function canonicalMetaString(meta: readonly MetaEntry[]): string {
+	return [...dedupeMeta(meta).entries()]
+		.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+		.map(([id, mtime]) => `${id}\t${mtime}`)
+		.join('\n');
 }
 
 /** True when Stremio's change index cannot be assumed identical to the stored map. */
 export function stremioMetaChanged(previous: StremioIndex | null, meta: MetaEntry[]): boolean {
 	if (previous === null) return true;
-	if (meta.length !== Object.keys(previous).length) return true;
-	for (const [id, mtime] of meta) {
+	const metaMap = dedupeMeta(meta);
+	if (metaMap.size !== Object.keys(previous).length) return true;
+	for (const [id, mtime] of metaMap) {
 		if (previous[id]?.mtime !== mtime) return true;
 	}
 	return false;
@@ -176,19 +212,25 @@ export function stremioSide(
 	return { index, items };
 }
 
-/** One item, narrowed to what a merge decision reads. */
+/** One item, narrowed to what a merge decision reads and coerced so it always passes validation. */
 function entryOf(item: LibraryItem, mtime: number): StremioIndexEntry {
 	return {
-		mtime,
-		type: item.type,
-		removed: item.removed,
-		temp: item.temp,
+		mtime: normalizeMtime(mtime),
+		type: typeof item.type === 'string' && item.type.length > 0 ? item.type : 'other',
+		removed: Boolean(item.removed),
+		temp: Boolean(item.temp),
 		// An item never played carries no field at all, which reads as the empty watched set — the same
 		// reading the merge gives an empty string.
-		watched: item.state?.watched ?? '',
-		video_id: item.state?.video_id ?? '',
-		timesWatched: item.state?.timesWatched ?? 0,
-		flaggedWatched: item.state?.flaggedWatched ?? 0
+		watched: typeof item.state?.watched === 'string' ? item.state.watched : '',
+		video_id: typeof item.state?.video_id === 'string' ? item.state.video_id : '',
+		timesWatched:
+			typeof item.state?.timesWatched === 'number' && Number.isFinite(item.state.timesWatched)
+				? item.state.timesWatched
+				: 0,
+		flaggedWatched:
+			typeof item.state?.flaggedWatched === 'number' && Number.isFinite(item.state.flaggedWatched)
+				? item.state.flaggedWatched
+				: 0
 	};
 }
 

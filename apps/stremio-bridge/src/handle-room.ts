@@ -53,6 +53,8 @@ import { type MetaEntry, datastoreMeta } from './stremio';
 import {
 	STREMIO_INDEX_VERSION,
 	type StremioIndex,
+	canonicalMetaString,
+	describeInvalidIndexRecord,
 	readIndexRecord,
 	stremioMetaChanged
 } from './stremio-index';
@@ -65,6 +67,7 @@ const snapshotChunkKey = (index: number): string => `snapshot:chunk:${index}`;
 /** Stremio's side as the last pass read it: what a delta compares the meta index against. */
 const STREMIO_INDEX_KEY = 'stremio-index';
 const STREMIO_INDEX_META_KEY = 'stremio-index:meta';
+const STREMIO_META_DIGEST_KEY = 'stremio-meta-digest';
 const stremioIndexChunkKey = (index: number): string => `stremio-index:chunk:${index}`;
 
 /** Entries per sharded DO storage value so a large library never nears the 2 MiB value ceiling. */
@@ -404,14 +407,25 @@ export class HandleRoom extends DurableObject<Env> {
 				probe.syncRequestedAt !== null && probe.syncRequestedAt > lastSyncRequest;
 			const stremio = { stremioApi: this.env.STREMIO_API_URL, authKey: bridge.stremioAuthKey };
 			const indexStore = stremioIndexStore(this.ctx.storage);
-			const [previousIndex, meta] = await Promise.all([indexStore.read(), datastoreMeta(stremio)]);
-			if (!marqueeChanged && !syncRequested && !stremioMetaChanged(previousIndex, meta))
+			const [previousIndex, storedMetaDigest, meta] = await Promise.all([
+				indexStore.read(),
+				this.ctx.storage.get<string>(STREMIO_META_DIGEST_KEY),
+				datastoreMeta(stremio)
+			]);
+			const currentMetaDigest = await hashMeta(meta);
+			const stremioChanged =
+				previousIndex === null ||
+				(storedMetaDigest !== undefined
+					? currentMetaDigest !== storedMetaDigest
+					: stremioMetaChanged(previousIndex, meta));
+			if (!marqueeChanged && !syncRequested && !stremioChanged)
 				return { kind: 'probe', result: null, blocked: null, probed: true };
 
 			const result = await this.reconcile(bridge, { meta, index: previousIndex });
 			// Recorded only for a pass that returned: one that threw must leave the watermark where it was,
 			// or the change it failed to apply would read as settled until Marquee's next write.
 			await this.ctx.storage.put(SEQUENCE_KEY, probe.sequence);
+			await this.ctx.storage.put(STREMIO_META_DIGEST_KEY, currentMetaDigest);
 			if (syncRequested && probe.syncRequestedAt !== null) {
 				await this.ctx.storage.put(LAST_SYNC_REQUEST_KEY, probe.syncRequestedAt);
 			}
@@ -547,6 +561,15 @@ export async function writeSnapshot(storage: DurableObjectStorage, items: Snapsh
 	await deleteChunked(storage, staleKeys);
 }
 
+/** Hashes the canonicalized `datastoreMeta` index so probe comparisons survive ghost IDs. */
+async function hashMeta(meta: readonly MetaEntry[]): Promise<string> {
+	const digest = await crypto.subtle.digest(
+		'SHA-256',
+		new TextEncoder().encode(canonicalMetaString(meta))
+	);
+	return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 /**
  * The map a delta is computed against — a sibling of the snapshot, sharded per `SHARD_SIZE` entries,
  * failing closed (`null`) if any shard or header is unreadable.
@@ -556,7 +579,10 @@ function stremioIndexStore(storage: DurableObjectStorage): StremioIndexStore {
 		async read() {
 			const meta = await storage.get<unknown>(STREMIO_INDEX_META_KEY);
 			if (meta !== undefined) {
-				if (!isShardMeta(meta, STREMIO_INDEX_VERSION)) return null;
+				if (!isShardMeta(meta, STREMIO_INDEX_VERSION)) {
+					console.warn('[room] stremio-index header invalid; rebuilding');
+					return null;
+				}
 				if (meta.chunks === 0) return {};
 
 				const keys = Array.from({ length: meta.chunks }, (_, i) => stremioIndexChunkKey(i));
@@ -564,18 +590,32 @@ function stremioIndexStore(storage: DurableObjectStorage): StremioIndexStore {
 				for (let index = 0; index < keys.length; index += ORDERING_GET_MAX) {
 					const batch = await storage.get<unknown>(keys.slice(index, index + ORDERING_GET_MAX));
 					for (const key of keys.slice(index, index + ORDERING_GET_MAX)) {
-						const parsed = readIndexRecord({
+						const record = {
 							version: STREMIO_INDEX_VERSION,
 							items: batch.get(key)
-						});
-						if (parsed === null) return null;
+						};
+						const parsed = readIndexRecord(record);
+						if (parsed === null) {
+							console.warn(
+								`[room] stremio-index shard ${key} rejected (${describeInvalidIndexRecord(record)}); rebuilding`
+							);
+							return null;
+						}
 						Object.assign(merged, parsed);
 					}
 				}
 				return merged;
 			}
 
-			return readIndexRecord(await storage.get<unknown>(STREMIO_INDEX_KEY));
+			const legacy = await storage.get<unknown>(STREMIO_INDEX_KEY);
+			if (legacy === undefined) return null;
+			const parsed = readIndexRecord(legacy);
+			if (parsed === null) {
+				console.warn(
+					`[room] stremio-index legacy record rejected (${describeInvalidIndexRecord(legacy)}); rebuilding`
+				);
+			}
+			return parsed;
 		},
 		async write(items: StremioIndex) {
 			const prevMeta = await storage.get<unknown>(STREMIO_INDEX_META_KEY);
