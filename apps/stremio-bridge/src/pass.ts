@@ -160,6 +160,8 @@ export interface PassResult {
 	conflicts: ReportedConflict[];
 	/** Capped outbound writes and conflicts reported to Marquee's integrations hub. */
 	activity: IntegrationActivityItem[];
+	/** Post-write `[id, mtime]` entries for every item sent via `datastorePut` during this pass. */
+	writtenMeta: MetaEntry[];
 }
 
 export async function reconcilePass(input: PassInput): Promise<PassResult> {
@@ -265,10 +267,13 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 	}
 
 	await datastorePut(input.stremio, writtenItems);
+	const writtenMeta: MetaEntry[] = [];
 	if (writtenItems.length > 0) {
 		for (const item of writtenItems) {
+			const mtime = Date.parse(item._mtime ?? '') || 0;
+			writtenMeta.push([item._id, mtime]);
 			side.index[item._id] = {
-				mtime: Date.parse(item._mtime ?? '') || 0,
+				mtime,
 				type: item.type,
 				removed: item.removed,
 				temp: item.temp,
@@ -344,7 +349,8 @@ export async function reconcilePass(input: PassInput): Promise<PassResult> {
 				creates.notOnPlatform
 		},
 		conflicts: reportedConflicts,
-		activity
+		activity,
+		writtenMeta
 	};
 }
 
@@ -524,13 +530,27 @@ function createItem(
 	const isWatched = watched.length > 0;
 	const state = isMovie
 		? {
-				watched: '',
-				video_id: title.id,
+				timeWatched: 0,
+				timeOffset: 0,
+				overallTimeWatched: 0,
 				timesWatched: isWatched ? 1 : 0,
 				flaggedWatched: isWatched ? 1 : 0,
-				...(isWatched ? { lastWatched: now, timeOffset: 0 } : {})
+				duration: 0,
+				watched: '',
+				video_id: title.id,
+				...(isWatched ? { lastWatched: title.lastWatchedAt ?? now } : {})
 			}
-		: { watched: encode(keys, watched), video_id: keys[0] ?? title.id };
+		: {
+				timeWatched: 0,
+				timeOffset: 0,
+				overallTimeWatched: 0,
+				timesWatched: 0,
+				flaggedWatched: 0,
+				duration: 0,
+				watched: encode(keys, watched),
+				video_id: keys[0] ?? title.id,
+				...(isWatched && title.lastWatchedAt ? { lastWatched: title.lastWatchedAt } : {})
+			};
 
 	const item: LibraryItem = {
 		_id: title.id,
@@ -538,7 +558,7 @@ function createItem(
 		type: isMovie ? 'movie' : 'series',
 		removed: false,
 		temp: false,
-		_ctime: now,
+		_ctime: title.addedAt ?? now,
 		_mtime: now,
 		state
 	};
@@ -588,7 +608,8 @@ function dryRun(
 		},
 		truncated: plan.truncated || creates.deferred > 0 || orderingsTruncated,
 		conflicts: plan.conflicts.slice(0, REPORT_CONFLICTS_MAX),
-		activity: []
+		activity: [],
+		writtenMeta: []
 	};
 }
 

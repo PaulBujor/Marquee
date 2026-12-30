@@ -156,7 +156,9 @@ describe('GET /api/v1/library', () => {
 		expect(Object.keys(asAlice).sort()).toEqual(['entries', 'nextCursor']);
 		expect(asAlice.entries.map((entry) => entry.media.id)).toEqual(['m2', 'm1']);
 		expect(asAlice.entries[1].tracking).toMatchObject({ status: 'completed', rating: 5 });
-		expect(asAlice.entries[0].episodes).toEqual([{ season: 1, episode: 1, watched: true }]);
+		expect(asAlice.entries[0].episodes).toEqual([
+			{ season: 1, episode: 1, watched: true, updatedAt: ADDED }
+		]);
 
 		expect(asBob.entries.map((entry) => entry.media.id)).toEqual(['m3', 'm1']);
 		expect(asBob.entries[1].tracking).toMatchObject({ status: 'want_to_watch', rating: null });
@@ -323,7 +325,9 @@ describe('POST /api/v1/library', () => {
 			favorite: true
 		});
 		expect(byId.get(SHOW)!.tracking).toMatchObject({ status: 'watching' });
-		expect(byId.get(SHOW)!.episodes).toEqual([{ season: 1, episode: 1, watched: true }]);
+		expect(byId.get(SHOW)!.episodes).toEqual([
+			{ season: 1, episode: 1, watched: true, updatedAt: expect.any(Number) }
+		]);
 	});
 
 	it('is idempotent: replaying the identical batch changes nothing and still answers 200', async () => {

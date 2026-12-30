@@ -1248,4 +1248,70 @@ describe('integration reporting and sync-now', () => {
 			upstream.asked.filter(({ path, method }) => path === '/api/v1/library' && method === 'GET')
 		).toHaveLength(1);
 	});
+
+	it('updates the meta digest with post-put mtimes so the next alarm settles as a probe', async () => {
+		const MOVIE = 'tt1160419';
+		const futureMtime = '2027-01-15T12:00:00.000Z';
+		const watchedAtMs = Date.UTC(2026, 6, 25, 10, 59, 3, 811);
+		const upstream = upstreams({
+			items: [
+				libraryItem({
+					_id: MOVIE,
+					name: 'Dune',
+					type: 'movie',
+					temp: true,
+					_mtime: futureMtime,
+					state: { watched: [MOVIE], lastWatched: '' }
+				})
+			],
+			entries: [
+				{
+					imdbId: MOVIE,
+					tracking: {
+						mediaId: 'dune-id',
+						status: 'completed',
+						removed: false,
+						statusUpdatedAt: watchedAtMs
+					},
+					media: { id: 'dune-id', type: 'movie' },
+					episodes: null
+				}
+			]
+		});
+		const { room: handle, values } = room({ marquee: upstream.marquee });
+		await writeSnapshot(
+			{
+				get: async (k: string) => values.get(k),
+				put: async (entries: Record<string, unknown>) => {
+					for (const [k, v] of Object.entries(entries)) values.set(k, v);
+				},
+				delete: async (keys: string[]) => {
+					for (const k of keys) values.delete(k);
+				}
+			} as unknown as DurableObjectStorage,
+			{ [MOVIE]: { removed: false, watched: [MOVIE] } }
+		);
+		vi.stubGlobal('fetch', upstream.fetch);
+
+		await handle.alarm();
+
+		const puts = upstream.account.requests.filter((one) => /datastorePut$/.test(one.url));
+		expect(puts).toHaveLength(1);
+		const putItem = (puts[0]!.body.changes as LibraryItem[])[0]!;
+		expect(putItem.temp).toBe(false);
+		expect(Date.parse(putItem._mtime ?? '')).toBeGreaterThan(Date.parse(futureMtime));
+		expect(putItem.state.lastWatched).toBe(new Date(watchedAtMs).toISOString());
+
+		// Immediately following alarm must settle on a cheap probe with zero reads or library GETs.
+		upstream.asked.length = 0;
+		const readsBefore = upstream.datastoreReads().length;
+		const metasBefore = upstream.datastoreMetas().length;
+		await handle.alarm();
+
+		expect(upstream.datastoreMetas().length).toBe(metasBefore + 1);
+		expect(upstream.datastoreReads().length).toBe(readsBefore);
+		expect(
+			upstream.asked.filter(({ path, method }) => path === '/api/v1/library' && method === 'GET')
+		).toHaveLength(0);
+	});
 });

@@ -657,4 +657,112 @@ describe('writing only what actually changed', () => {
 		expect(result.commands).toHaveLength(1);
 		expect(result.truncated).toBe(true);
 	});
+
+	it('advances _mtime strictly past a future or same-second item _mtime', () => {
+		const nowIso = '2026-12-30T10:00:00.200Z';
+		const future = libraryItem({
+			_id: 'tt1160419',
+			temp: true,
+			_mtime: '2027-01-15T12:00:00.400Z',
+			state: { watched: ['tt1160419'] }
+		});
+		const sameSecond = libraryItem({
+			_id: 'tt0133093',
+			temp: true,
+			_mtime: '2026-12-30T10:00:00.900Z',
+			state: { watched: ['tt0133093'] }
+		});
+
+		const result = plan({
+			items: [future, sameSecond],
+			entries: [
+				title({ id: 'tt1160419', type: 'movie', watched: ['tt1160419'] }),
+				title({ id: 'tt0133093', type: 'movie', watched: ['tt0133093'] })
+			],
+			snapshot: {
+				tt1160419: { removed: false, watched: ['tt1160419'] },
+				tt0133093: { removed: false, watched: ['tt0133093'] }
+			},
+			videoKeys: {},
+			nowIso
+		});
+
+		expect(result.puts).toHaveLength(2);
+		expect(result.puts.find((item) => item._id === 'tt1160419')?._mtime).toBe(
+			'2027-01-15T12:00:01.000Z'
+		);
+		expect(result.puts.find((item) => item._id === 'tt0133093')?._mtime).toBe(
+			'2026-12-30T10:00:01.000Z'
+		);
+	});
+
+	it('uses title.lastWatchedAt when item lastWatched is absent or empty and preserves existing', () => {
+		const watchedAt = '2026-07-25T10:59:03.811Z';
+		const existingWatchedAt = '2025-02-01T00:00:00.000Z';
+		const missing = libraryItem({
+			_id: 'tt1160419',
+			temp: true,
+			state: { watched: ['tt1160419'], lastWatched: '' }
+		});
+		const populated = libraryItem({
+			_id: 'tt0133093',
+			temp: true,
+			state: { watched: ['tt0133093'], lastWatched: existingWatchedAt }
+		});
+
+		const result = plan({
+			items: [missing, populated],
+			entries: [
+				title({
+					id: 'tt1160419',
+					type: 'movie',
+					watched: ['tt1160419'],
+					lastWatchedAt: watchedAt
+				}),
+				title({
+					id: 'tt0133093',
+					type: 'movie',
+					watched: ['tt0133093'],
+					lastWatchedAt: watchedAt
+				})
+			],
+			snapshot: {
+				tt1160419: { removed: false, watched: ['tt1160419'] },
+				tt0133093: { removed: false, watched: ['tt0133093'] }
+			},
+			videoKeys: {},
+			nowIso: '2026-12-30T10:00:00.000Z'
+		});
+
+		expect(result.puts.find((item) => item._id === 'tt1160419')?.state?.lastWatched).toBe(
+			watchedAt
+		);
+		expect(result.puts.find((item) => item._id === 'tt0133093')?.state?.lastWatched).toBe(
+			existingWatchedAt
+		);
+	});
+
+	it('fills all six required numeric LibraryItemState fields on puts', () => {
+		const sparse = {
+			...seriesItem({ watched: [KEYS[0]] }),
+			state: { video_id: KEYS[0], watched: bitfield.encode([KEYS[0]]) }
+		};
+
+		const result = plan({
+			items: [sparse],
+			entries: [title({ watched: [KEYS[0], KEYS[1]], lastWatchedAt: '2026-08-05T21:30:00.000Z' })],
+			snapshot: { [SERIES]: { removed: false, watched: [KEYS[0]] } }
+		});
+
+		expect(result.puts).toHaveLength(1);
+		expect(result.puts[0]?.state).toMatchObject({
+			timeWatched: 0,
+			timeOffset: 0,
+			overallTimeWatched: 0,
+			timesWatched: 0,
+			flaggedWatched: 0,
+			duration: 0,
+			lastWatched: '2026-08-05T21:30:00.000Z'
+		});
+	});
 });

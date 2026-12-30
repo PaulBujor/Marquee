@@ -427,8 +427,20 @@ describe('adding a title only Marquee has', () => {
 	// `datastorePut` replaces, and a create has no item to echo, so the whole item is supplied here —
 	// from the catalogue, which is what Stremio itself would render.
 	it('creates the item from the catalogue, with the bitfield Marquee holds', async () => {
+		const addedAtMs = Date.UTC(2026, 6, 25, 10, 57, 23);
+		const completedAtMs = Date.UTC(2026, 6, 25, 10, 59, 3, 811);
 		const { pass, account } = run({
-			entries: [movieEntry()],
+			entries: [
+				movieEntry({
+					tracking: {
+						mediaId: 'media-2',
+						status: 'completed',
+						removed: false,
+						addedAt: addedAtMs,
+						statusUpdatedAt: completedAtMs
+					}
+				})
+			],
 			movies: [MOVIE],
 			names: { [MOVIE]: 'The Matrix' }
 		});
@@ -442,28 +454,36 @@ describe('adding a title only Marquee has', () => {
 			type: 'movie',
 			posterShape: 'poster',
 			removed: false,
-			temp: false
+			temp: false,
+			_ctime: new Date(addedAtMs).toISOString()
 		});
 		expect(item?.poster).toContain(MOVIE);
 		expect(item?.state.video_id).toBe(MOVIE);
 		expect(item?.state).toMatchObject({
 			watched: '',
+			timeWatched: 0,
+			timeOffset: 0,
+			overallTimeWatched: 0,
 			timesWatched: 1,
 			flaggedWatched: 1,
-			timeOffset: 0
+			duration: 0,
+			lastWatched: new Date(completedAtMs).toISOString()
 		});
+		expect(result.writtenMeta).toEqual([[MOVIE, Date.parse(item!._mtime ?? '')]]);
 		expect(result.counts).toEqual({ applied: 1, created: 1, conflicted: 0, skipped: 0 });
 		// An agreement, because Stremio now holds the item: the next pass reads it and writes nothing.
 		expect(result.snapshot?.[MOVIE]).toEqual({ removed: false, watched: [MOVIE] });
 
 		const again = run({ items: [item!], entries: [movieEntry()], snapshot: result.snapshot ?? {} });
 
-		expect((await again.pass).counts).toEqual({
+		const againResult = await again.pass;
+		expect(againResult.counts).toEqual({
 			applied: 0,
 			created: 0,
 			conflicted: 0,
 			skipped: 0
 		});
+		expect(againResult.writtenMeta).toEqual([]);
 		expect(written(again.account)).toEqual([]);
 	});
 
@@ -489,17 +509,44 @@ describe('adding a title only Marquee has', () => {
 	});
 
 	it('creates a series against the ordering it looked up, and keeps that ordering', async () => {
+		const addedAtMs = Date.UTC(2026, 6, 1, 8, 0, 0);
+		const epWatchedMs = Date.UTC(2026, 6, 10, 21, 15, 0);
 		const { pass, account, catalogue, orderings } = run({
-			entries: [entry({ episodes: [{ season: 1, episode: 3, watched: true }] })],
+			entries: [
+				entry({
+					tracking: {
+						mediaId: 'media-1',
+						status: 'watching',
+						removed: false,
+						addedAt: addedAtMs
+					},
+					episodes: [{ season: 1, episode: 3, watched: true, updatedAt: epWatchedMs }]
+				})
+			],
 			names: { [SERIES]: 'Game of Thrones' }
 		});
 
 		const result = await pass;
 		const [item] = written(account);
 
-		expect(item).toMatchObject({ _id: SERIES, name: 'Game of Thrones', type: 'series' });
+		expect(item).toMatchObject({
+			_id: SERIES,
+			name: 'Game of Thrones',
+			type: 'series',
+			_ctime: new Date(addedAtMs).toISOString()
+		});
+		expect(item?.state).toMatchObject({
+			timeWatched: 0,
+			timeOffset: 0,
+			overallTimeWatched: 0,
+			timesWatched: 0,
+			flaggedWatched: 0,
+			duration: 0,
+			lastWatched: new Date(epWatchedMs).toISOString()
+		});
 		// A series is indexed by the catalogue's ordering, not by its own id.
 		expect(watchedBitfield(KEYS).decode(item?.state.watched ?? '')).toEqual([KEYS[2]]);
+		expect(result.writtenMeta).toEqual([[SERIES, Date.parse(item!._mtime ?? '')]]);
 		expect(result.counts.created).toBe(1);
 		expect(catalogue.requests).toEqual([`${CATALOGUE}/meta/series/${SERIES}.json`]);
 		// Kept, so a series added here never costs a second look-up on the next pass.
@@ -860,6 +907,7 @@ describe('the per-pass caps', () => {
 			dryRun: true
 		}).pass;
 		expect(dry.activity).toEqual([]);
+		expect(dry.writtenMeta).toEqual([]);
 	});
 });
 

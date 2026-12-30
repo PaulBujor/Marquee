@@ -190,10 +190,16 @@ export interface LibraryEntry {
 	 * Stremio has, so "no alias" has to be distinguishable from a field the reader did not get.
 	 */
 	imdbId: string | null;
-	tracking: { mediaId: string; status: TrackingStatus; removed: boolean };
+	tracking: {
+		mediaId: string;
+		status: TrackingStatus;
+		removed: boolean;
+		statusUpdatedAt?: number;
+		addedAt?: number;
+	};
 	media: { id: string; type: MediaType };
 	/** Null for movies. `watched: false` rows are kept: an un-watch is a state, not an absence. */
-	episodes: { season: number; episode: number; watched: boolean }[] | null;
+	episodes: { season: number; episode: number; watched: boolean; updatedAt?: number }[] | null;
 }
 
 /**

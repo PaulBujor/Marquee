@@ -99,3 +99,103 @@ describe('a show', () => {
 		expect(adapted.titles[0]).toMatchObject({ removed: true });
 	});
 });
+
+describe('timestamps', () => {
+	const ADDED_MS = Date.UTC(2026, 6, 25, 10, 57, 23);
+	const COMPLETED_MS = Date.UTC(2026, 6, 25, 10, 59, 3, 811);
+	const EP1_MS = Date.UTC(2026, 7, 1, 20, 0, 0);
+	const EP2_MS = Date.UTC(2026, 7, 5, 21, 30, 0);
+	const UNWATCHED_MS = Date.UTC(2026, 7, 10, 12, 0, 0);
+
+	it('derives addedAt and lastWatchedAt for completed movies and ignores non-completed statusUpdatedAt', () => {
+		const adapted = adaptEntries([
+			entry({
+				imdbId: MOVIE,
+				media: { id: 'media-1', type: 'movie' },
+				tracking: {
+					mediaId: 'media-1',
+					status: 'completed',
+					removed: false,
+					addedAt: ADDED_MS,
+					statusUpdatedAt: COMPLETED_MS
+				},
+				episodes: null
+			}),
+			entry({
+				imdbId: 'tt0068646',
+				media: { id: 'media-2', type: 'movie' },
+				tracking: {
+					mediaId: 'media-2',
+					status: 'watching',
+					removed: false,
+					addedAt: ADDED_MS,
+					statusUpdatedAt: COMPLETED_MS
+				},
+				episodes: null
+			}),
+			entry({
+				imdbId: 'tt0111161',
+				media: { id: 'media-3', type: 'movie' },
+				tracking: {
+					mediaId: 'media-3',
+					status: 'completed',
+					removed: false,
+					addedAt: 0,
+					statusUpdatedAt: 0
+				},
+				episodes: null
+			})
+		]);
+
+		expect(adapted.titles).toEqual([
+			{
+				id: MOVIE,
+				type: 'movie',
+				removed: false,
+				watched: [MOVIE],
+				addedAt: new Date(ADDED_MS).toISOString(),
+				lastWatchedAt: new Date(COMPLETED_MS).toISOString()
+			},
+			{
+				id: 'tt0068646',
+				type: 'movie',
+				removed: false,
+				watched: [],
+				addedAt: new Date(ADDED_MS).toISOString()
+			},
+			{
+				id: 'tt0111161',
+				type: 'movie',
+				removed: false,
+				watched: ['tt0111161']
+			}
+		]);
+	});
+
+	it('derives show lastWatchedAt from the latest watched episode only', () => {
+		const adapted = adaptEntries([
+			entry({
+				tracking: {
+					mediaId: 'media-1',
+					status: 'watching',
+					removed: false,
+					addedAt: ADDED_MS
+				},
+				episodes: [
+					{ season: 1, episode: 1, watched: true, updatedAt: EP1_MS },
+					{ season: 1, episode: 2, watched: true, updatedAt: EP2_MS },
+					{ season: 1, episode: 3, watched: false, updatedAt: UNWATCHED_MS }
+				]
+			})
+		]);
+
+		expect(adapted.titles[0]).toEqual({
+			id: SERIES,
+			type: 'show',
+			removed: false,
+			watched: [`${SERIES}:1:1`, `${SERIES}:1:2`],
+			addedAt: new Date(ADDED_MS).toISOString(),
+			lastWatchedAt: new Date(EP2_MS).toISOString()
+		});
+	});
+});

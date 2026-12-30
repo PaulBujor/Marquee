@@ -25,6 +25,8 @@ export interface LibraryEpisode {
 	season: number;
 	episode: number;
 	watched: boolean;
+	/** Epoch ms when this episode watch state was last changed. */
+	updatedAt: number;
 }
 
 export interface LibraryEntry {
@@ -174,7 +176,12 @@ function toEntry(row: EntryRow, watches: LibraryEpisode[]): LibraryEntry {
 		episodes:
 			row.type === 'show'
 				? watches
-						.map(({ season, episode, watched }) => ({ season, episode, watched }))
+						.map(({ season, episode, watched, updatedAt }) => ({
+							season,
+							episode,
+							watched,
+							updatedAt
+						}))
 						.sort((a, b) => a.season - b.season || a.episode - b.episode)
 				: null
 	};
@@ -191,7 +198,8 @@ async function readWatches(db: Db, userId: string, mediaIds: string[]) {
 						mediaId: episodeWatches.mediaId,
 						season: episodeWatches.season,
 						episode: episodeWatches.episode,
-						watched: episodeWatches.watched
+						watched: episodeWatches.watched,
+						updatedAt: episodeWatches.updatedAt
 					})
 					.from(episodeWatches)
 					.where(and(eq(episodeWatches.userId, userId), inArray(episodeWatches.mediaId, ids)))
@@ -238,7 +246,12 @@ export async function readLibraryPage(
 	const episodesByMedia = new Map<string, LibraryEpisode[]>();
 	for (const watch of watchRows) {
 		const list = episodesByMedia.get(watch.mediaId) ?? [];
-		list.push({ season: watch.season, episode: watch.episode, watched: watch.watched });
+		list.push({
+			season: watch.season,
+			episode: watch.episode,
+			watched: watch.watched,
+			updatedAt: watch.updatedAt
+		});
 		episodesByMedia.set(watch.mediaId, list);
 	}
 
