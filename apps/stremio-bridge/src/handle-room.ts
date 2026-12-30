@@ -422,10 +422,14 @@ export class HandleRoom extends DurableObject<Env> {
 				return { kind: 'probe', result: null, blocked: null, probed: true };
 
 			const result = await this.reconcile(bridge, { meta, index: previousIndex });
+			const nextMetaDigest =
+				result.writtenMeta.length > 0
+					? await hashMeta([...meta, ...result.writtenMeta])
+					: currentMetaDigest;
 			// Recorded only for a pass that returned: one that threw must leave the watermark where it was,
 			// or the change it failed to apply would read as settled until Marquee's next write.
 			await this.ctx.storage.put(SEQUENCE_KEY, probe.sequence);
-			await this.ctx.storage.put(STREMIO_META_DIGEST_KEY, currentMetaDigest);
+			await this.ctx.storage.put(STREMIO_META_DIGEST_KEY, nextMetaDigest);
 			if (syncRequested && probe.syncRequestedAt !== null) {
 				await this.ctx.storage.put(LAST_SYNC_REQUEST_KEY, probe.syncRequestedAt);
 			}

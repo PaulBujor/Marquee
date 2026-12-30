@@ -222,9 +222,9 @@ describe('readLibraryPage', () => {
 
 		expect(byMedia.get('film')?.episodes).toBeNull();
 		expect(byMedia.get('series')?.episodes).toEqual([
-			{ season: 1, episode: 1, watched: true },
-			{ season: 1, episode: 2, watched: true },
-			{ season: 2, episode: 1, watched: false }
+			{ season: 1, episode: 1, watched: true, updatedAt: 2 },
+			{ season: 1, episode: 2, watched: true, updatedAt: 1 },
+			{ season: 2, episode: 1, watched: false, updatedAt: 3 }
 		]);
 	});
 

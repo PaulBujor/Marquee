@@ -241,9 +241,10 @@ describe('PATCH /api/v1/library/{type}/{id}', () => {
 
 		const entry = (await res.json()) as LibraryEntry;
 		expect(entry.episodes).toEqual([
-			{ season: 1, episode: 1, watched: true },
-			{ season: 1, episode: 2, watched: true }
+			{ season: 1, episode: 1, watched: true, updatedAt: ADDED },
+			{ season: 1, episode: 2, watched: true, updatedAt: expect.any(Number) }
 		]);
+		expect(entry.episodes![1]!.updatedAt).toBeGreaterThan(0);
 	});
 });
 

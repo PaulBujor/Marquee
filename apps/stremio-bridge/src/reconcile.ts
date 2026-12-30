@@ -31,12 +31,20 @@ export interface MarqueeTitle {
 	 * adapter's job: it has the numbers, while a bitfield has only positions.
 	 */
 	watched: string[];
+	/** ISO-8601 UTC timestamp of when the title was added in Marquee. */
+	addedAt?: string;
+	/** ISO-8601 UTC timestamp of when the movie was completed or the latest episode was watched. */
+	lastWatchedAt?: string;
 }
 
 /** What both sides last agreed on for one title, in the same vocabulary. */
 export interface SnapshotItem {
 	removed: boolean;
 	watched: string[];
+	/** ISO-8601 UTC timestamp of when the title was added in Marquee. */
+	addedAt?: string;
+	/** ISO-8601 UTC timestamp of when the movie was completed or the latest episode was watched. */
+	lastWatchedAt?: string;
 }
 
 /** Per title, by IMDb id. An id with no entry has never been agreed on. */
@@ -56,10 +64,13 @@ export interface StremioItem {
 	state?: {
 		watched?: string;
 		video_id?: string;
+		timeWatched?: number;
+		timeOffset?: number;
+		overallTimeWatched?: number;
 		timesWatched?: number;
 		flaggedWatched?: number;
+		duration?: number;
 		lastWatched?: string;
-		timeOffset?: number;
 	};
 }
 
@@ -336,27 +347,43 @@ export function planReconcile(input: ReconcileInput): ReconcilePlan {
 			// plans it again from the same agreement.
 			if (!budgeted()) continue;
 
+			const baseState = {
+				timeWatched: 0,
+				timeOffset: 0,
+				overallTimeWatched: 0,
+				timesWatched: 0,
+				flaggedWatched: 0,
+				duration: 0,
+				...item.state
+			};
+
 			const nextState =
 				type === 'movie'
 					? merged.length > 0
 						? {
-								...item.state,
+								...baseState,
 								watched: '',
 								timesWatched: Math.max(1, item.state?.timesWatched ?? 0),
 								flaggedWatched: Math.max(1, item.state?.flaggedWatched ?? 0),
-								lastWatched: item.state?.lastWatched ?? nowIso,
+								lastWatched: item.state?.lastWatched || title?.lastWatchedAt || nowIso,
 								timeOffset: 0
 							}
 						: {
-								...item.state,
+								...baseState,
 								watched: ''
 							}
-					: { ...item.state, watched: encode(keys, merged) };
+					: {
+							...baseState,
+							watched: encode(keys, merged),
+							...(merged.length > 0 && !item.state?.lastWatched && title?.lastWatchedAt
+								? { lastWatched: title.lastWatchedAt }
+								: {})
+						};
 
 			plan.snapshot[id] = target;
 			plan.puts.push({
 				...item,
-				_mtime: nowIso,
+				_mtime: nextMtime(item._mtime, nowIso),
 				removed: target.removed,
 				temp: false,
 				state: nextState
@@ -462,6 +489,18 @@ function hasLegacyMovieBit(id: string, state: StremioItem['state']): boolean {
 		state.watched !== '' &&
 		decode(state.watched, [id])?.includes(id) === true
 	);
+}
+
+/**
+ * Returns an `_mtime` strictly newer than `existing` at Stremio's 1-second timestamp resolution
+ * (and never older than `nowIso`), so clients pull a bridge write instead of pushing an older copy back.
+ */
+function nextMtime(existing: string | undefined, nowIso: string): string {
+	const nowMs = Date.parse(nowIso);
+	const existingMs = existing ? Date.parse(existing) : Number.NaN;
+	if (!Number.isFinite(existingMs)) return nowIso;
+	const minNextMs = (Math.floor(existingMs / 1000) + 1) * 1000;
+	return new Date(Math.max(Number.isFinite(nowMs) ? nowMs : Date.now(), minNextMs)).toISOString();
 }
 
 /** Same tombstone flag and same watched set. Order is the catalogue's, so compare as sets. */
